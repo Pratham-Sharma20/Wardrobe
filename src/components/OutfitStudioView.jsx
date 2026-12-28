@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CATEGORY_MAP,
   COLORS,
@@ -9,6 +9,7 @@ import {
   WEATHER_OPTIONS,
 } from '../data/constants.js';
 import { generateOutfits } from '../engine/outfitEngine.js';
+import { createOutfitCollage } from '../utils/outfitCollage.js';
 
 export function OutfitStudioView({
   items,
@@ -19,12 +20,23 @@ export function OutfitStudioView({
   onFeedbackOutfit,
   onWearOutfit,
   onGoToCloset,
+  onAiPairOutfits,
+  onGenerateOutfitImage,
 }) {
   const [occasion, setOccasion] = useState('any');
   const [season, setSeason] = useState('any');
   const [weather, setWeather] = useState('any');
   const [comfort, setComfort] = useState([]);
   const [seed, setSeed] = useState(0);
+
+  const [studioMode, setStudioMode] = useState('rule'); // 'rule' | 'ai'
+  const [aiOutfits, setAiOutfits] = useState([]);
+  const [aiPairingLoading, setAiPairingLoading] = useState(false);
+  const [aiPairingError, setAiPairingError] = useState(null);
+  const [collages, setCollages] = useState({});
+  const [generatedLooks, setGeneratedLooks] = useState({});
+  const [generatingLookId, setGeneratingLookId] = useState(null);
+  const [lookErrors, setLookErrors] = useState({});
 
   const [showColorTable, setShowColorTable] = useState(false);
   const [pairA, setPairA] = useState('denim');
@@ -73,17 +85,94 @@ export function OutfitStudioView({
     onUpdateColorPairs(colorPairs.filter((_, i) => i !== index));
   };
 
+  const activeOutfits = useMemo(() => {
+    if (studioMode === 'ai') return aiOutfits;
+    return result.status === 'ok' ? result.outfits : [];
+  }, [studioMode, aiOutfits, result]);
+
+  useEffect(() => {
+    let cancelled = false;
+    activeOutfits.forEach((outfit) => {
+      if (collages[outfit.id]) return;
+      const withPhotos = (outfit.items || []).filter((i) => Boolean(i?.photoDataUrl));
+      if (withPhotos.length < 2) return;
+      createOutfitCollage(outfit.items, outfit.title || outfit.outfitType)
+        .then((url) => {
+          if (!cancelled && url) {
+            setCollages((prev) => ({ ...prev, [outfit.id]: url }));
+          }
+        })
+        .catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOutfits, collages]);
+
+  const handleRunAiPairing = async () => {
+    if (!onAiPairOutfits || aiPairingLoading) return;
+    setAiPairingLoading(true);
+    setAiPairingError(null);
+    try {
+      const paired = await onAiPairOutfits({ occasion, season, weather, limit: 5 });
+      setAiOutfits(paired);
+      setStudioMode('ai');
+    } catch (err) {
+      setAiPairingError(err?.message || 'AI outfit pairing failed.');
+    } finally {
+      setAiPairingLoading(false);
+    }
+  };
+
+  const handleGenerateLook = async (outfit) => {
+    if (!onGenerateOutfitImage || generatingLookId) return;
+    setGeneratingLookId(outfit.id);
+    setLookErrors((prev) => ({ ...prev, [outfit.id]: null }));
+    try {
+      const imageDataUrl = await onGenerateOutfitImage(outfit);
+      if (imageDataUrl) {
+        setGeneratedLooks((prev) => ({ ...prev, [outfit.id]: imageDataUrl }));
+      }
+    } catch (err) {
+      setLookErrors((prev) => ({
+        ...prev,
+        [outfit.id]: err?.message || 'Could not generate AI outfit image.',
+      }));
+    } finally {
+      setGeneratingLookId(null);
+    }
+  };
+
   return (
     <section aria-labelledby="studio-heading" className="view-section">
       <div className="section-header">
         <div>
           <h2 id="studio-heading">Outfit Studio</h2>
           <p className="section-subtitle">
-            Rule-based outfit suggestions across Separates, One-piece, Saree, Kurta, and Lehenga.
-            Archived and laundry items are excluded.
+            AI &amp; rule-based outfit suggestions across Separates, One-piece, Saree, Kurta, and
+            Lehenga. Archived and laundry items are excluded.
           </p>
         </div>
         <div className="section-actions">
+          {onAiPairOutfits && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleRunAiPairing}
+              disabled={items.length < 2 || aiPairingLoading}
+            >
+              {aiPairingLoading ? 'AI pairing…' : 'AI Pair My Closet'}
+            </button>
+          )}
+          {aiOutfits.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setStudioMode((m) => (m === 'ai' ? 'rule' : 'ai'))}
+            >
+              {studioMode === 'ai' ? 'Show Rule-based' : 'Show AI Pairings'}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary"
@@ -94,14 +183,23 @@ export function OutfitStudioView({
           </button>
           <button
             type="button"
-            className="btn btn-primary"
-            onClick={() => setSeed((s) => s + 1)}
+            className="btn btn-secondary"
+            onClick={() => {
+              setStudioMode('rule');
+              setSeed((s) => s + 1);
+            }}
             disabled={items.length === 0}
           >
             Shuffle combinations
           </button>
         </div>
       </div>
+
+      {aiPairingError && (
+        <div className="alert alert-error" role="alert" style={{ marginBottom: '12px' }}>
+          {aiPairingError}
+        </div>
+      )}
 
       {showColorTable && (
         <section className="panel-card color-table-panel" aria-labelledby="color-table-heading">
@@ -237,7 +335,7 @@ export function OutfitStudioView({
         </fieldset>
       </div>
 
-      {result.status !== 'ok' ? (
+      {studioMode === 'rule' && result.status !== 'ok' ? (
         <div className="empty-state" role="status">
           <h3>No outfit suggestions yet</h3>
           <p>{result.message}</p>
@@ -267,19 +365,82 @@ export function OutfitStudioView({
         </div>
       ) : (
         <div className="outfit-grid">
-          {result.outfits.map((outfit, index) => {
+          {activeOutfits.map((outfit, index) => {
             const existing = outfitMapBySig[outfit.signature];
             const isSaved = Boolean(existing?.saved);
             const feedback = existing?.feedback ?? null;
+            const collageUrl = collages[outfit.id];
+            const generatedLookUrl = generatedLooks[outfit.id];
+            const photoCount = (outfit.items || []).filter((i) => Boolean(i?.photoDataUrl)).length;
+            const isAiOutfit = outfit.source === 'ai';
 
             return (
               <article key={outfit.id} className="outfit-card">
                 <div className="outfit-card-header">
                   <span className="outfit-rank">
-                    Suggestion #{index + 1} • {outfit.outfitType}
+                    {outfit.title ? `${outfit.title} • ` : `Suggestion #${index + 1} • `}
+                    {outfit.outfitType}
                   </span>
-                  <span className="badge badge-neutral">Rule-based</span>
+                  <span className={`badge ${isAiOutfit ? 'badge-accent' : 'badge-neutral'}`}>
+                    {isAiOutfit ? 'AI Stylist' : 'Rule-based'}
+                  </span>
                 </div>
+
+                {(generatedLookUrl || collageUrl) && (
+                  <div className="outfit-visual-preview">
+                    <img
+                      src={generatedLookUrl || collageUrl}
+                      alt={`${outfit.title || outfit.outfitType} outfit visual`}
+                      className="outfit-composite-img"
+                    />
+                    <div className="outfit-visual-actions">
+                      <a
+                        href={generatedLookUrl || collageUrl}
+                        download={`${(outfit.title || outfit.outfitType).toLowerCase().replace(/\s+/g, '-')}.png`}
+                        className="btn btn-ghost btn-sm"
+                      >
+                        Download image
+                      </a>
+                      {onGenerateOutfitImage && photoCount >= 2 && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleGenerateLook(outfit)}
+                          disabled={generatingLookId === outfit.id}
+                        >
+                          {generatingLookId === outfit.id
+                            ? 'Generating AI look…'
+                            : generatedLookUrl
+                              ? 'Regenerate AI look'
+                              : 'AI Generate Look'}
+                        </button>
+                      )}
+                    </div>
+                    {lookErrors[outfit.id] && (
+                      <p className="field-error" role="alert">
+                        {lookErrors[outfit.id]}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {!generatedLookUrl && !collageUrl && onGenerateOutfitImage && photoCount >= 2 && (
+                  <div className="outfit-visual-actions">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => handleGenerateLook(outfit)}
+                      disabled={generatingLookId === outfit.id}
+                    >
+                      {generatingLookId === outfit.id ? 'Generating AI look…' : 'AI Generate Look'}
+                    </button>
+                    {lookErrors[outfit.id] && (
+                      <p className="field-error" role="alert">
+                        {lookErrors[outfit.id]}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <ul className="outfit-pieces">
                   {outfit.items.map((item) => {

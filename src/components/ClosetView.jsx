@@ -14,6 +14,8 @@ const COMFORT_LABEL_MAP = Object.fromEntries(COMFORT_OPTIONS.map((c) => [c.id, c
 export function ClosetView({
   items,
   neglectedDaysThreshold = 30,
+  aiUploadStatus = null,
+  onAiPhotoUpload,
   onAddClick,
   onEditItem,
   onToggleArchive,
@@ -31,8 +33,10 @@ export function ClosetView({
   const [laundryFilter, setLaundryFilter] = useState('all');
   const [archiveFilter, setArchiveFilter] = useState('active');
   const [neglectedOnly, setNeglectedOnly] = useState(false);
+  const [isDraggingPhotos, setIsDraggingPhotos] = useState(false);
 
   const importInputRef = useRef(null);
+  const aiPhotoInputRef = useRef(null);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -114,6 +118,16 @@ export function ClosetView({
     e.target.value = '';
   };
 
+  const handleAiFilesSelected = (files) => {
+    if (!files || files.length === 0 || !onAiPhotoUpload) return;
+    onAiPhotoUpload(Array.from(files));
+  };
+
+  const handleAiInputChange = (e) => {
+    handleAiFilesSelected(e.target.files);
+    e.target.value = '';
+  };
+
   return (
     <section aria-labelledby="closet-heading" className="view-section">
       <div className="section-header">
@@ -121,7 +135,7 @@ export function ClosetView({
           <h2 id="closet-heading">Your Closet</h2>
           <p className="section-subtitle">
             {items.length} {items.length === 1 ? 'item' : 'items'} stored locally in IndexedDB.
-            All tags are manual and editable.
+            Upload photos for automatic AI tagging, or add/edit details manually.
           </p>
         </div>
         <div className="section-actions">
@@ -142,6 +156,7 @@ export function ClosetView({
           </button>
           <input
             ref={importInputRef}
+            tabIndex={-1}
             type="file"
             accept="application/json,.json"
             onChange={handleImportChange}
@@ -153,11 +168,76 @@ export function ClosetView({
               Load sample wardrobe
             </button>
           )}
-          <button type="button" className="btn btn-primary" onClick={onAddClick}>
+          {onAiPhotoUpload && (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => aiPhotoInputRef.current?.click()}
+                disabled={Boolean(aiUploadStatus?.active)}
+              >
+                {aiUploadStatus?.active
+                  ? `Analyzing ${aiUploadStatus.processed}/${aiUploadStatus.total}…`
+                  : 'Upload photos (AI)'}
+              </button>
+              <input
+                ref={aiPhotoInputRef}
+                tabIndex={-1}
+                type="file"
+                multiple
+                accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+                onChange={handleAiInputChange}
+                className="sr-only"
+                aria-label="Upload clothing photos for automatic AI tagging"
+              />
+            </>
+          )}
+          <button type="button" className="btn btn-secondary" onClick={onAddClick}>
             + Add item
           </button>
         </div>
       </div>
+
+      {onAiPhotoUpload && (
+        <div
+          className={`panel-card ai-dropzone ${isDraggingPhotos ? 'ai-dropzone--active' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingPhotos(true);
+          }}
+          onDragLeave={() => setIsDraggingPhotos(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingPhotos(false);
+            handleAiFilesSelected(e.dataTransfer?.files);
+          }}
+        >
+          <div className="ai-dropzone-content">
+            <div>
+              <strong>Zero-Form AI Closet Upload</strong>
+              <p className="panel-desc" style={{ margin: '4px 0 0' }}>
+                Drop or select photos of your clothes—AI automatically detects category, color,
+                fabric, season, occasion, and saves them to your closet.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => aiPhotoInputRef.current?.click()}
+              disabled={Boolean(aiUploadStatus?.active)}
+            >
+              {aiUploadStatus?.active
+                ? `Analyzing ${aiUploadStatus.processed}/${aiUploadStatus.total}…`
+                : 'Choose photos'}
+            </button>
+          </div>
+          {aiUploadStatus?.error && (
+            <div className="alert alert-error" role="alert" style={{ marginTop: '10px' }}>
+              {aiUploadStatus.error}
+            </div>
+          )}
+        </div>
+      )}
 
       {items.length > 0 && (
         <div className="filter-bar" role="search" aria-label="Filter closet items">
@@ -283,7 +363,17 @@ export function ClosetView({
             manual tags—or restore from a backup file.
           </p>
           <div className="empty-state-actions">
-            <button type="button" className="btn btn-primary" onClick={onAddClick}>
+            {onAiPhotoUpload && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => aiPhotoInputRef.current?.click()}
+                disabled={Boolean(aiUploadStatus?.active)}
+              >
+                Upload photos (AI)
+              </button>
+            )}
+            <button type="button" className="btn btn-secondary" onClick={onAddClick}>
               Add your first item
             </button>
             <button type="button" className="btn btn-secondary" onClick={onLoadSample}>

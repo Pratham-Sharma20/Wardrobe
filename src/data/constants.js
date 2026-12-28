@@ -1,3 +1,5 @@
+import palette from '../../backend/app/palette.json' with { type: 'json' };
+
 export const CATEGORIES = [
   { id: 'top', label: 'Top / Shirt / Tee', role: 'top', group: 'Western' },
   { id: 'bottom', label: 'Bottom / Jeans / Trousers', role: 'bottom', group: 'Western' },
@@ -17,29 +19,7 @@ export const CATEGORIES = [
 
 export const CATEGORY_MAP = Object.fromEntries(CATEGORIES.map((c) => [c.id, c]));
 
-export const COLORS = [
-  { id: 'black', label: 'Black', hex: '#1f2328', family: 'neutral' },
-  { id: 'white', label: 'White', hex: '#f8fafc', family: 'neutral' },
-  { id: 'ivory', label: 'Ivory / Cream', hex: '#f5f0e1', family: 'neutral' },
-  { id: 'beige', label: 'Beige / Camel', hex: '#d2b48c', family: 'neutral' },
-  { id: 'grey', label: 'Grey', hex: '#8b949e', family: 'neutral' },
-  { id: 'navy', label: 'Navy', hex: '#1e3a5f', family: 'neutral' },
-  { id: 'denim', label: 'Denim Blue', hex: '#4a6fa5', family: 'cool' },
-  { id: 'brown', label: 'Brown / Earth', hex: '#6f4e37', family: 'neutral' },
-  { id: 'red', label: 'Red / Crimson', hex: '#b91c1c', family: 'warm' },
-  { id: 'maroon', label: 'Maroon / Wine', hex: '#7f1d1d', family: 'warm' },
-  { id: 'terracotta', label: 'Terracotta / Rust', hex: '#c2593f', family: 'warm' },
-  { id: 'orange', label: 'Orange / Saffron', hex: '#d97706', family: 'warm' },
-  { id: 'yellow', label: 'Yellow / Mustard', hex: '#eab308', family: 'warm' },
-  { id: 'olive', label: 'Olive / Sage', hex: '#6b7f4e', family: 'cool' },
-  { id: 'green', label: 'Emerald / Green', hex: '#15803d', family: 'cool' },
-  { id: 'teal', label: 'Teal / Peacock', hex: '#0f766e', family: 'cool' },
-  { id: 'blue', label: 'Sky / Cobalt Blue', hex: '#2563eb', family: 'cool' },
-  { id: 'purple', label: 'Purple / Plum', hex: '#7e22ce', family: 'cool' },
-  { id: 'pink', label: 'Pink / Rose', hex: '#db2777', family: 'warm' },
-  { id: 'gold', label: 'Gold / Metallic', hex: '#ca8a04', family: 'neutral' },
-  { id: 'silver', label: 'Silver / Metallic', hex: '#94a3b8', family: 'neutral' },
-];
+export const COLORS = palette.colors;
 
 export const COLOR_MAP = Object.fromEntries(COLORS.map((c) => [c.id, c]));
 
@@ -47,22 +27,7 @@ export const COLOR_MAP = Object.fromEntries(COLORS.map((c) => [c.id, c]));
  * Editable color-pair compatibility table for non-neutral pairs.
  * Neutrals match anything automatically.
  */
-export const DEFAULT_COLOR_PAIRS = [
-  { a: 'denim', b: 'terracotta', rating: 'great' },
-  { a: 'denim', b: 'yellow', rating: 'great' },
-  { a: 'denim', b: 'pink', rating: 'good' },
-  { a: 'olive', b: 'terracotta', rating: 'great' },
-  { a: 'olive', b: 'yellow', rating: 'good' },
-  { a: 'olive', b: 'maroon', rating: 'great' },
-  { a: 'green', b: 'pink', rating: 'great' },
-  { a: 'green', b: 'yellow', rating: 'good' },
-  { a: 'teal', b: 'terracotta', rating: 'great' },
-  { a: 'teal', b: 'pink', rating: 'good' },
-  { a: 'purple', b: 'yellow', rating: 'good' },
-  { a: 'maroon', b: 'pink', rating: 'good' },
-  { a: 'red', b: 'blue', rating: 'clash' },
-  { a: 'orange', b: 'purple', rating: 'clash' },
-];
+export const DEFAULT_COLOR_PAIRS = palette.pairs;
 
 export const SEASONS = [
   { id: 'all-season', label: 'All-Season' },

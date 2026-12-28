@@ -7,6 +7,7 @@ import {
   OCCASIONS,
   SEASONS,
 } from '../data/constants.js';
+import { Modal } from './Modal.jsx';
 import { processPhotoFile } from '../utils/photo.js';
 
 const CATEGORY_GROUPS = ['Western', 'Traditional & Fusion', 'Layers & Finishing'];
@@ -53,18 +54,14 @@ export function ItemFormModal({ open, initialItem, onSave, onClose }) {
   const [formError, setFormError] = useState(null);
   const [isReadingPhoto, setIsReadingPhoto] = useState(false);
 
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const saveErrorRef = useRef(null);
   const nameInputRef = useRef(null);
 
   useEffect(() => {
-    if (!open) return;
-    nameInputRef.current?.focus();
-
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, onClose]);
+    if (saveError) saveErrorRef.current?.focus();
+  }, [saveError]);
 
   if (!open) return null;
 
@@ -130,8 +127,10 @@ export function ItemFormModal({ open, initialItem, onSave, onClose }) {
     setEditingTagIndex(null);
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving || isReadingPhoto) return;
+    setSaveError(null);
     setFormError(null);
 
     const trimmedName = form.name.trim();
@@ -172,302 +171,308 @@ export function ItemFormModal({ open, initialItem, onSave, onClose }) {
       updatedAt: nowIso,
     };
 
-    onSave(record);
+    setIsSaving(true);
+    try {
+      await onSave(record);
+    } catch (error) {
+      setSaveError(error?.message || 'Could not save this item. Try again.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const selectedColor = COLOR_MAP[form.color];
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={onClose}>
-      <div
-        className="modal-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="item-modal-title"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="modal-header">
-          <h2 id="item-modal-title" className="modal-title">
-            {initialItem ? 'Edit Wardrobe Item' : 'Add Wardrobe Item'}
-          </h2>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={onClose}
-            aria-label="Close modal"
-          >
-            ✕
-          </button>
-        </div>
+    <Modal labelledBy="item-modal-title" initialFocus={nameInputRef} onCancel={onClose}>
+      <div className="modal-header">
+        <h2 id="item-modal-title" className="modal-title">
+          {initialItem ? 'Edit Wardrobe Item' : 'Add Wardrobe Item'}
+        </h2>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={onClose}
+          aria-label="Close modal"
+        >
+          ✕
+        </button>
+      </div>
 
-        <form onSubmit={handleSubmit} className="item-form" noValidate>
-          {formError && (
-            <div className="alert alert-error" role="alert">
-              {formError}
-            </div>
-          )}
+      <form onSubmit={handleSubmit} className="item-form" noValidate>
+        {formError && (
+          <div className="alert alert-error" role="alert">
+            {formError}
+          </div>
+        )}
 
-          <div className="form-grid">
-            <div className="form-field">
-              <label htmlFor="item-name">
-                Item name <span aria-hidden="true">*</span>
-              </label>
-              <input
-                ref={nameInputRef}
-                id="item-name"
-                type="text"
-                required
-                value={form.name}
-                onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="e.g., Handloom Cotton Kurta"
-              />
-            </div>
+        <div className="form-grid">
+          <div className="form-field">
+            <label htmlFor="item-name">
+              Item name <span aria-hidden="true">*</span>
+            </label>
+            <input
+              ref={nameInputRef}
+              id="item-name"
+              type="text"
+              required
+              value={form.name}
+              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+              placeholder="e.g., Handloom Cotton Kurta"
+            />
+          </div>
 
-            <div className="form-field">
-              <label htmlFor="item-category">Category (Western, Traditional & Fusion)</label>
-              <select
-                id="item-category"
-                value={form.category}
-                onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value }))}
-              >
-                {CATEGORY_GROUPS.map((group) => (
-                  <optgroup key={group} label={group}>
-                    {CATEGORIES.filter((c) => c.group === group).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="item-color">Primary color</label>
-              <div className="color-select-wrap">
-                <span
-                  className="color-swatch"
-                  style={{ backgroundColor: selectedColor?.hex ?? '#ccc' }}
-                  aria-hidden="true"
-                />
-                <select
-                  id="item-color"
-                  value={form.color}
-                  onChange={(e) => setForm((prev) => ({ ...prev, color: e.target.value }))}
-                >
-                  {COLORS.map((c) => (
+          <div className="form-field">
+            <label htmlFor="item-category">Category (Western, Traditional & Fusion)</label>
+            <select
+              id="item-category"
+              value={form.category}
+              onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value }))}
+            >
+              {CATEGORY_GROUPS.map((group) => (
+                <optgroup key={group} label={group}>
+                  {CATEGORIES.filter((c) => c.group === group).map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.label}
                     </option>
                   ))}
-                </select>
+                </optgroup>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="item-color">Primary color</label>
+            <div className="color-select-wrap">
+              <span
+                className="color-swatch"
+                style={{ backgroundColor: selectedColor?.hex ?? '#ccc' }}
+                aria-hidden="true"
+              />
+              <select
+                id="item-color"
+                value={form.color}
+                onChange={(e) => setForm((prev) => ({ ...prev, color: e.target.value }))}
+              >
+                {COLORS.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="item-fabric">Fabric (optional)</label>
+            <input
+              id="item-fabric"
+              type="text"
+              value={form.fabric}
+              onChange={(e) => setForm((prev) => ({ ...prev, fabric: e.target.value }))}
+              placeholder="e.g., Cotton, Silk, Linen, Denim"
+            />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="item-price">Price (optional, for cost per wear)</label>
+            <input
+              id="item-price"
+              type="number"
+              min="0"
+              step="0.01"
+              value={form.price}
+              onChange={(e) => setForm((prev) => ({ ...prev, price: e.target.value }))}
+              placeholder="e.g., 45.00"
+            />
+          </div>
+
+          <div className="form-field form-field--checkbox">
+            <label className="checkbox-inline">
+              <input
+                type="checkbox"
+                checked={form.inLaundry}
+                onChange={(e) => setForm((prev) => ({ ...prev, inLaundry: e.target.checked }))}
+              />
+              <span>Currently in laundry (exclude from outfit suggestions)</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="form-section">
+          <span className="field-legend">Photo preview (optional, stored locally)</span>
+          <div className="photo-upload-row">
+            {form.photoDataUrl ? (
+              <div className="photo-preview-box">
+                <img src={form.photoDataUrl} alt={`${form.name || 'Item'} preview`} />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setForm((prev) => ({ ...prev, photoDataUrl: null }));
+                    setPhotoError(null);
+                  }}
+                >
+                  Remove photo
+                </button>
               </div>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="item-fabric">Fabric (optional)</label>
+            ) : (
+              <div className="photo-placeholder-box">No photo selected</div>
+            )}
+            <div className="photo-input-col">
+              <label htmlFor="item-photo" className="btn btn-secondary">
+                {isReadingPhoto ? 'Reading image…' : 'Choose image'}
+              </label>
               <input
-                id="item-fabric"
-                type="text"
-                value={form.fabric}
-                onChange={(e) => setForm((prev) => ({ ...prev, fabric: e.target.value }))}
-                placeholder="e.g., Cotton, Silk, Linen, Denim"
+                id="item-photo"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+                onChange={handlePhotoChange}
+                className="sr-only"
               />
+              <p className="field-hint">JPEG, PNG, WebP, GIF, or AVIF up to 5 MB.</p>
+              {photoError && (
+                <p className="field-error" role="alert">
+                  {photoError}
+                </p>
+              )}
             </div>
+          </div>
+        </div>
 
-            <div className="form-field">
-              <label htmlFor="item-price">Price (optional, for cost per wear)</label>
-              <input
-                id="item-price"
-                type="number"
-                min="0"
-                step="0.01"
-                value={form.price}
-                onChange={(e) => setForm((prev) => ({ ...prev, price: e.target.value }))}
-                placeholder="e.g., 45.00"
-              />
-            </div>
-
-            <div className="form-field form-field--checkbox">
-              <label className="checkbox-inline">
+        <fieldset className="form-section">
+          <legend className="field-legend">Seasons / Weather</legend>
+          <div className="pill-group">
+            {SEASONS.map((s) => (
+              <label key={s.id} className="pill-checkbox">
                 <input
                   type="checkbox"
-                  checked={form.inLaundry}
-                  onChange={(e) => setForm((prev) => ({ ...prev, inLaundry: e.target.checked }))}
+                  checked={form.seasons.includes(s.id)}
+                  onChange={() => toggleMulti('seasons', s.id)}
                 />
-                <span>Currently in laundry (exclude from outfit suggestions)</span>
+                <span>{s.label}</span>
               </label>
-            </div>
+            ))}
           </div>
+        </fieldset>
 
-          <div className="form-section">
-            <span className="field-legend">Photo preview (optional, stored locally)</span>
-            <div className="photo-upload-row">
-              {form.photoDataUrl ? (
-                <div className="photo-preview-box">
-                  <img src={form.photoDataUrl} alt={`${form.name || 'Item'} preview`} />
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      setForm((prev) => ({ ...prev, photoDataUrl: null }));
-                      setPhotoError(null);
-                    }}
-                  >
-                    Remove photo
-                  </button>
-                </div>
-              ) : (
-                <div className="photo-placeholder-box">No photo selected</div>
-              )}
-              <div className="photo-input-col">
-                <label htmlFor="item-photo" className="btn btn-secondary">
-                  {isReadingPhoto ? 'Reading image…' : 'Choose image'}
-                </label>
+        <fieldset className="form-section">
+          <legend className="field-legend">Occasions</legend>
+          <div className="pill-group">
+            {OCCASIONS.map((o) => (
+              <label key={o.id} className="pill-checkbox">
                 <input
-                  id="item-photo"
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
-                  onChange={handlePhotoChange}
-                  className="sr-only"
+                  type="checkbox"
+                  checked={form.occasions.includes(o.id)}
+                  onChange={() => toggleMulti('occasions', o.id)}
                 />
-                <p className="field-hint">JPEG, PNG, WebP, GIF, or AVIF up to 5 MB.</p>
-                {photoError && (
-                  <p className="field-error" role="alert">
-                    {photoError}
-                  </p>
-                )}
-              </div>
-            </div>
+                <span>{o.label}</span>
+              </label>
+            ))}
           </div>
+        </fieldset>
 
-          <fieldset className="form-section">
-            <legend className="field-legend">Seasons / Weather</legend>
-            <div className="pill-group">
-              {SEASONS.map((s) => (
-                <label key={s.id} className="pill-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={form.seasons.includes(s.id)}
-                    onChange={() => toggleMulti('seasons', s.id)}
-                  />
-                  <span>{s.label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
+        <fieldset className="form-section">
+          <legend className="field-legend">Comfort, Modesty & Accessibility Preferences</legend>
+          <div className="pill-group">
+            {COMFORT_OPTIONS.map((c) => (
+              <label key={c.id} className="pill-checkbox">
+                <input
+                  type="checkbox"
+                  checked={form.comfort.includes(c.id)}
+                  onChange={() => toggleMulti('comfort', c.id)}
+                />
+                <span>{c.label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
 
-          <fieldset className="form-section">
-            <legend className="field-legend">Occasions</legend>
-            <div className="pill-group">
-              {OCCASIONS.map((o) => (
-                <label key={o.id} className="pill-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={form.occasions.includes(o.id)}
-                    onChange={() => toggleMulti('occasions', o.id)}
-                  />
-                  <span>{o.label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-
-          <fieldset className="form-section">
-            <legend className="field-legend">Comfort, Modesty & Accessibility Preferences</legend>
-            <div className="pill-group">
-              {COMFORT_OPTIONS.map((c) => (
-                <label key={c.id} className="pill-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={form.comfort.includes(c.id)}
-                    onChange={() => toggleMulti('comfort', c.id)}
-                  />
-                  <span>{c.label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-
-          <div className="form-section">
-            <label htmlFor="item-tag-input" className="field-legend">
-              Manual tags (user-entered, click any tag to edit)
-            </label>
-            <div className="tag-input-row">
-              <input
-                id="item-tag-input"
-                type="text"
-                value={tagInput}
-                onChange={(e) => setTagInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleAddTag();
-                  }
-                }}
-                placeholder="e.g., pockets, handloom, soft-collar"
-              />
-              <button type="button" className="btn btn-secondary" onClick={handleAddTag}>
-                Add tag
-              </button>
-            </div>
-            {form.tags.length > 0 && (
-              <ul className="tag-list" aria-label="Manual item tags">
-                {form.tags.map((tag, index) => (
-                  <li key={`${tag}-${index}`} className="tag-chip">
-                    {editingTagIndex === index ? (
-                      <input
-                        type="text"
-                        className="tag-edit-input"
-                        value={editingTagValue}
-                        aria-label={`Edit tag ${tag}`}
-                        autoFocus
-                        onChange={(e) => setEditingTagValue(e.target.value)}
-                        onBlur={() => commitEditTag(index)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            commitEditTag(index);
-                          } else if (e.key === 'Escape') {
-                            e.stopPropagation();
-                            setEditingTagIndex(null);
-                          }
-                        }}
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        className="tag-edit-btn"
-                        onClick={() => startEditTag(index)}
-                        title="Click to edit tag"
-                      >
-                        #{tag}
-                      </button>
-                    )}
+        <div className="form-section">
+          <label htmlFor="item-tag-input" className="field-legend">
+            Manual tags (user-entered, click any tag to edit)
+          </label>
+          <div className="tag-input-row">
+            <input
+              id="item-tag-input"
+              type="text"
+              value={tagInput}
+              onChange={(e) => setTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddTag();
+                }
+              }}
+              placeholder="e.g., pockets, handloom, soft-collar"
+            />
+            <button type="button" className="btn btn-secondary" onClick={handleAddTag}>
+              Add tag
+            </button>
+          </div>
+          {form.tags.length > 0 && (
+            <ul className="tag-list" aria-label="Manual item tags">
+              {form.tags.map((tag, index) => (
+                <li key={`${tag}-${index}`} className="tag-chip">
+                  {editingTagIndex === index ? (
+                    <input
+                      type="text"
+                      className="tag-edit-input"
+                      value={editingTagValue}
+                      aria-label={`Edit tag ${tag}`}
+                      autoFocus
+                      onChange={(e) => setEditingTagValue(e.target.value)}
+                      onBlur={() => commitEditTag(index)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitEditTag(index);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditingTagIndex(null);
+                        }
+                      }}
+                    />
+                  ) : (
                     <button
                       type="button"
-                      className="tag-remove-btn"
-                      onClick={() => handleRemoveTag(index)}
-                      aria-label={`Remove tag ${tag}`}
+                      className="tag-edit-btn"
+                      onClick={() => startEditTag(index)}
+                      title="Click to edit tag"
                     >
-                      ×
+                      #{tag}
                     </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+                  )}
+                  <button
+                    type="button"
+                    className="tag-remove-btn"
+                    onClick={() => handleRemoveTag(index)}
+                    aria-label={`Remove tag ${tag}`}
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
 
-          <div className="modal-actions">
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={isReadingPhoto}>
-              {initialItem ? 'Save changes' : 'Add to closet'}
-            </button>
+        {saveError && (
+          <div className="alert alert-error" role="alert" tabIndex={-1} ref={saveErrorRef}>
+            {saveError}
           </div>
-        </form>
-      </div>
-    </div>
+        )}
+
+        <div className="modal-actions">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={isReadingPhoto || isSaving}>
+            {initialItem ? 'Save changes' : 'Add to closet'}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }

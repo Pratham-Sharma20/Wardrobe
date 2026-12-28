@@ -112,4 +112,66 @@ describe('Phase 1 Screen Tests', () => {
     fireEvent.change(input, { target: { value: '14' } });
     expect(onChangeNeglectedThreshold).toHaveBeenCalledWith(14);
   });
+
+  it('triggers zero-form AI photo upload when files are selected in ClosetView', () => {
+    const onAiPhotoUpload = vi.fn();
+    render(
+      <ClosetView
+        items={[]}
+        onAiPhotoUpload={onAiPhotoUpload}
+        onAddClick={vi.fn()}
+        onEditItem={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onDeleteItem={vi.fn()}
+        onToggleLaundry={vi.fn()}
+        onLogWear={vi.fn()}
+        onLoadSample={vi.fn()}
+        onExportBackup={vi.fn()}
+        onImportBackup={vi.fn()}
+      />
+    );
+
+    const fileInput = screen.getByLabelText(/Upload clothing photos for automatic AI tagging/i);
+    const file = new File(['abc'], 'shirt.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    expect(onAiPhotoUpload).toHaveBeenCalledWith([file]);
+  });
+
+  it('runs AI outfit pairing in OutfitStudioView and renders AI Stylist badge', async () => {
+    const items = [
+      { id: 't1', name: 'White Tee', category: 'top', color: 'white', seasons: ['all-season'], occasions: ['casual'], comfort: [], inLaundry: false, archived: false },
+      { id: 'b1', name: 'Denim Jeans', category: 'bottom', color: 'denim', seasons: ['all-season'], occasions: ['casual'], comfort: [], inLaundry: false, archived: false },
+    ];
+    const onAiPairOutfits = vi.fn().mockResolvedValue([
+      {
+        id: 'ai-outfit-1',
+        title: 'Classic Tee & Denim',
+        outfitType: 'Separates',
+        items,
+        signature: 'b1|t1',
+        explanation: 'Clean everyday contrast.',
+        source: 'ai',
+      },
+    ]);
+
+    render(
+      <OutfitStudioView
+        items={items}
+        outfits={[]}
+        colorPairs={[]}
+        onUpdateColorPairs={vi.fn()}
+        onSaveOutfit={vi.fn()}
+        onFeedbackOutfit={vi.fn()}
+        onWearOutfit={vi.fn()}
+        onGoToCloset={vi.fn()}
+        onAiPairOutfits={onAiPairOutfits}
+        onGenerateOutfitImage={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /AI Pair My Closet/i }));
+    expect(onAiPairOutfits).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('AI Stylist')).toBeInTheDocument();
+    expect(screen.getByText(/Classic Tee & Denim/i)).toBeInTheDocument();
+  });
 });

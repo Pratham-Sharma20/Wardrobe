@@ -1,7 +1,10 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional, Protocol
+from fastapi import Request
+from pymongo import timeout
 from pymongo.database import Database
+from .backups import MongoBackups, Snapshot
 from .models import (
     UserRecord,
     WardrobeItemIn,
@@ -17,6 +20,12 @@ def _utc_now_iso() -> str:
 
 
 class WardrobeStore(Protocol):
+    backend_name: str
+    def has_settings(self, user_id: str) -> bool: ...
+    def save_backup(self, user_id: str, snapshot: Snapshot) -> None: ...
+    def load_backup(self, user_id: str) -> dict | None: ...
+    def ping(self) -> None: ...
+    def account_status(self, user_id: str) -> Optional[str]: ...
     def create_user(self, user: UserRecord) -> UserRecord: ...
     def get_user_by_email(self, email: str) -> Optional[UserRecord]: ...
     def list_items(self, user_id: str) -> list[WardrobeItemOut]: ...
@@ -32,16 +41,35 @@ class WardrobeStore(Protocol):
     def delete_account_data(self, user_id: str) -> None: ...
 
 
+def get_store(request: Request) -> WardrobeStore:
+    return request.app.state.store
+
+
 class InMemoryWardrobeStore:
     """User-scoped in-memory store mirroring MongoDB collections for unit tests."""
 
+    backend_name = "memory"
+
+    def ping(self) -> None:
+        pass
+
+    def account_status(self, user_id: str) -> Optional[str]:
+        return "active" if any(u.userId == user_id for u in self._users.values()) else None
+
     def __init__(self) -> None:
+        self._backups = {}
         self._users: dict[str, UserRecord] = {}
         self._items: dict[str, dict[str, WardrobeItemOut]] = {}
         self._photos: dict[str, dict[str, str]] = {}
         self._outfits: dict[str, dict[str, WardrobeOutfitOut]] = {}
         self._settings: dict[str, WardrobeSettingsIn] = {}
         self.deleted_user_ids: list[str] = []
+
+    def save_backup(self, user_id: str, snapshot: Snapshot) -> None:
+        self._backups[user_id] = snapshot.model_dump()
+
+    def load_backup(self, user_id: str) -> dict | None:
+        return self._backups.get(user_id)
 
     def create_user(self, user: UserRecord) -> UserRecord:
         self._users[user.email.lower()] = user
@@ -112,6 +140,9 @@ class InMemoryWardrobeStore:
         del user_outfits[outfit_id]
         return True
 
+    def has_settings(self, user_id: str) -> bool:
+        return user_id in self._settings
+
     def get_settings(self, user_id: str) -> WardrobeSettingsIn:
         return self._settings.get(user_id, WardrobeSettingsIn())
 
@@ -120,6 +151,7 @@ class InMemoryWardrobeStore:
         return settings
 
     def delete_account_data(self, user_id: str) -> None:
+        self._backups.pop(user_id, None)
         self._items.pop(user_id, None)
         self._photos.pop(user_id, None)
         self._outfits.pop(user_id, None)
@@ -133,13 +165,34 @@ class InMemoryWardrobeStore:
 class MongoWardrobeStore:
     """MongoDB persistence adapter with strict userId scoping on every query."""
 
+    backend_name = "mongodb"
+
+    def ping(self) -> None:
+        with timeout(2):
+            self.db.command("ping")
+
+    def account_status(self, user_id: str) -> Optional[str]:
+        doc = self.users.find_one({"userId": user_id}, {"status": 1})
+        return doc.get("status", "active") if doc else None
+
+    def resume_account_deletions(self) -> None:
+        for user in self.users.find({"status": "deleting"}, {"userId": 1}):
+            self.delete_account_data(user["userId"])
+
     def __init__(self, db: Database) -> None:
         self.db = db
+        self.backups = MongoBackups(db)
         self.users = db["users"]
         self.items = db["wardrobe_items"]
         self.photos = db["wardrobe_photos"]
         self.outfits = db["wardrobe_outfits"]
         self.settings = db["wardrobe_settings"]
+
+    def save_backup(self, user_id: str, snapshot: Snapshot) -> None:
+        self.backups.save(user_id, snapshot)
+
+    def load_backup(self, user_id: str) -> dict | None:
+        return self.backups.load(user_id)
 
     def create_user(self, user: UserRecord) -> UserRecord:
         doc = user.model_dump()
@@ -228,6 +281,9 @@ class MongoWardrobeStore:
         res = self.outfits.delete_one({"userId": user_id, "id": outfit_id})
         return res.deleted_count > 0
 
+    def has_settings(self, user_id: str) -> bool:
+        return self.settings.find_one({"userId": user_id}, {"_id": 1}) is not None
+
     def get_settings(self, user_id: str) -> WardrobeSettingsIn:
         doc = self.settings.find_one({"userId": user_id}, {"_id": 0, "userId": 0})
         return WardrobeSettingsIn(**doc) if doc else WardrobeSettingsIn()
@@ -244,6 +300,11 @@ class MongoWardrobeStore:
         return settings
 
     def delete_account_data(self, user_id: str) -> None:
+        # Repeating any step after an interruption is safe. Delete the marker last.
+        self.users.update_one({"userId": user_id}, {"$set": {"status": "deleting"}})
+        self.db.sync_records.delete_many({"userId": user_id})
+        self.db.sync_photos.delete_many({"userId": user_id})
+        self.backups.chunks.delete_many({"userId": user_id})
         self.photos.delete_many({"userId": user_id})
         self.outfits.delete_many({"userId": user_id})
         self.items.delete_many({"userId": user_id})

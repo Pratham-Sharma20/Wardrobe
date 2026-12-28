@@ -2,6 +2,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import uuid
 from fastapi import HTTPException, status
+from pymongo.errors import DuplicateKeyError
 from .middlewares import create_access_token, hash_password, verify_password
 from .models import (
     AuthTokenOut,
@@ -37,7 +38,10 @@ class AuthController:
             passwordHash=hash_password(payload.password),
             createdAt=datetime.now(timezone.utc).isoformat(),
         )
-        store.create_user(user)
+        try:
+            store.create_user(user)
+        except DuplicateKeyError as exc:
+            raise HTTPException(status_code=409, detail="An account with this email already exists.") from exc
         token = create_access_token(user_id, email)
         return AuthTokenOut(accessToken=token, userId=user_id, email=email)
 
@@ -45,7 +49,7 @@ class AuthController:
     def login(payload: UserLoginIn, store: WardrobeStore) -> AuthTokenOut:
         email = payload.email.strip().lower()
         user = store.get_user_by_email(email)
-        if not user or not verify_password(payload.password, user.passwordHash):
+        if not user or not verify_password(payload.password, user.passwordHash) or store.account_status(user.userId) != "active":
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password.",
@@ -149,6 +153,7 @@ class RecommendationController:
             weather=req.weather,
             comfort=req.comfort,
             limit=req.limit,
+            seed=req.seed,
         )
 
 

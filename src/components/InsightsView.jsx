@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { CATEGORY_MAP, COLOR_MAP } from '../data/constants.js';
 import {
   calculateCostPerWear,
@@ -16,12 +15,8 @@ export function InsightsView({
   onEditItem,
   onWearOutfit,
   onRemoveSavedOutfit,
-  onMigrateToCloud,
-  onDeleteCloudAccount,
+  children,
 }) {
-  const [cloudUrl, setCloudUrl] = useState('http://localhost:8000');
-  const [cloudToken, setCloudToken] = useState('');
-  const [cloudBusy, setCloudBusy] = useState(false);
   const stats = getWardrobeStats(items, outfits, { daysThreshold: neglectedDaysThreshold });
   const neglected = getNeglectedItems(items, { daysThreshold: neglectedDaysThreshold });
   const savedOutfits = outfits.filter((o) => o.saved);
@@ -217,69 +212,8 @@ export function InsightsView({
         </section>
       </div>
 
-      <section aria-labelledby="cloud-sync-heading" className="panel-card roadmap-card">
-        <h3 id="cloud-sync-heading">Phase 2: Cloud Sync &amp; Account Migration (MongoDB)</h3>
-        <p className="panel-desc">
-          Connect to the FastAPI + MongoDB service to migrate your local backup to your private
-          account. Your local IndexedDB copy is kept until upload is verified.
-        </p>
-
-        <div className="form-grid" style={{ marginBottom: '12px' }}>
-          <div className="form-field">
-            <label htmlFor="cloud-api-url">FastAPI Backend URL</label>
-            <input
-              id="cloud-api-url"
-              type="text"
-              value={cloudUrl}
-              onChange={(e) => setCloudUrl(e.target.value)}
-              placeholder="http://localhost:8000"
-            />
-          </div>
-          <div className="form-field">
-            <label htmlFor="cloud-auth-token">Access Token (JWT)</label>
-            <input
-              id="cloud-auth-token"
-              type="text"
-              value={cloudToken}
-              onChange={(e) => setCloudToken(e.target.value)}
-              placeholder="Paste your authenticated Bearer JWT"
-            />
-          </div>
-        </div>
-
-        <div className="section-actions" style={{ marginBottom: '16px' }}>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={cloudBusy || !cloudUrl.trim() || !cloudToken.trim() || !onMigrateToCloud}
-            onClick={async () => {
-              setCloudBusy(true);
-              try {
-                await onMigrateToCloud({ baseUrl: cloudUrl.trim(), token: cloudToken.trim() });
-              } finally {
-                setCloudBusy(false);
-              }
-            }}
-          >
-            {cloudBusy ? 'Migrating…' : 'Migrate local backup to cloud'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm btn-ghost-danger"
-            disabled={cloudBusy || !cloudUrl.trim() || !cloudToken.trim() || !onDeleteCloudAccount}
-            onClick={async () => {
-              setCloudBusy(true);
-              try {
-                await onDeleteCloudAccount({ baseUrl: cloudUrl.trim(), token: cloudToken.trim() });
-              } finally {
-                setCloudBusy(false);
-              }
-            }}
-          >
-            Delete cloud account &amp; data
-          </button>
-        </div>
-
+      {children}
+      <section className="panel-card roadmap-card">
         <h4>Later Phases (Roadmap)</h4>
         <ul className="roadmap-list">
           <li>

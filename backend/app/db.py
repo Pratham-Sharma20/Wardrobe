@@ -27,3 +27,8 @@ def ensure_mongo_indexes(db: Database) -> None:
         [("userId", ASCENDING)],
         unique=True,
     )
+    db["wardrobe_backup_chunks"].create_index(
+        [("userId", ASCENDING), ("generation", ASCENDING), ("part", ASCENDING)], unique=True
+    )
+    db.sync_records.create_index([("userId", 1), ("kind", 1), ("id", 1)], unique=True)
+    db.sync_photos.create_index([("userId", 1), ("digest", 1)], unique=True)

@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Response
+from .backups import Snapshot, legacy_export
 from .controllers import (
     AuthController,
     ClosetController,
@@ -7,7 +8,7 @@ from .controllers import (
     RecommendationController,
     SettingsController,
 )
-from .middlewares import AuthenticatedUser, get_current_user
+from .middlewares import AuthenticatedUser, get_current_user, get_deletion_user, get_writing_user
 from .models import (
     AuthTokenOut,
     BackupMigrationPayload,
@@ -49,7 +50,7 @@ def build_routers(get_store_dep) -> list[APIRouter]:
 
     @account_router.delete("/account")
     def delete_account(
-        user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_deletion_user),
         store: WardrobeStore = Depends(get_store_dep),
     ):
         return AuthController.delete_account(user.user_id, store)
@@ -73,7 +74,7 @@ def build_routers(get_store_dep) -> list[APIRouter]:
     def upsert_item(
         item_id: str,
         item: WardrobeItemIn,
-        user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_writing_user, scope="function"),
         store: WardrobeStore = Depends(get_store_dep),
     ):
         return ClosetController.upsert_item(user.user_id, item_id, item, store)
@@ -105,7 +106,7 @@ def build_routers(get_store_dep) -> list[APIRouter]:
     def upsert_outfit(
         outfit_id: str,
         outfit: WardrobeOutfitIn,
-        user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_writing_user, scope="function"),
         store: WardrobeStore = Depends(get_store_dep),
     ):
         return OutfitController.upsert_outfit(user.user_id, outfit_id, outfit, store)
@@ -128,7 +129,7 @@ def build_routers(get_store_dep) -> list[APIRouter]:
     @settings_router.put("", response_model=WardrobeSettingsIn)
     def update_settings(
         settings: WardrobeSettingsIn,
-        user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_writing_user, scope="function"),
         store: WardrobeStore = Depends(get_store_dep),
     ):
         return SettingsController.update_settings(user.user_id, settings, store)
@@ -141,10 +142,30 @@ def build_routers(get_store_dep) -> list[APIRouter]:
     ):
         return RecommendationController.recommend(user.user_id, req, store)
 
+    @account_router.put("/backup")
+    def save_backup(
+        snapshot: Snapshot,
+        user: AuthenticatedUser = Depends(get_writing_user, scope="function"),
+        store: WardrobeStore = Depends(get_store_dep),
+    ):
+        store.save_backup(user.user_id, snapshot)
+        return {"verified": True, "items": len(snapshot.items), "outfits": len(snapshot.outfits)}
+
+    @account_router.get("/backup")
+    def load_backup(response: Response, user: AuthenticatedUser = Depends(get_current_user),
+                    store: WardrobeStore = Depends(get_store_dep)):
+        response.headers["Cache-Control"] = "no-store"
+        snapshot = store.load_backup(user.user_id)
+        if snapshot is None:
+            snapshot = legacy_export(store, user.user_id)
+        if snapshot is None:
+            raise HTTPException(404, "This account has no cloud backup yet.")
+        return snapshot
+
     @migration_router.post("", response_model=MigrationResult)
     def migrate_local_backup(
         payload: BackupMigrationPayload,
-        user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_writing_user, scope="function"),
         store: WardrobeStore = Depends(get_store_dep),
     ):
         return MigrationController.migrate_backup(user.user_id, payload, store)

@@ -5,7 +5,7 @@
 export function createCloudClient({ baseUrl, token, fetchImpl = globalThis.fetch }) {
   const normalizedBase = (baseUrl || '').replace(/\/+$/, '');
 
-  async function request(path, options = {}) {
+  async function request(path, options = {}, textResponse = false) {
     if (!normalizedBase) {
       throw new Error('Cloud API URL is required.');
     }
@@ -24,14 +24,23 @@ export function createCloudClient({ baseUrl, token, fetchImpl = globalThis.fetch
     });
 
     if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`Cloud API error (${res.status}): ${detail || res.statusText}`);
+      const body = await res.json().catch(() => ({}));
+      const detail = typeof body.detail === 'string' ? body.detail : 'The cloud request could not be completed.';
+      const error = new Error(detail);
+      error.status = res.status;
+      throw error;
     }
 
-    return res.json();
+    return textResponse ? res.text() : res.json();
   }
 
   return {
+    listRecords: (kind, after, signal) => request('/api/sync/records?' + new URLSearchParams({ kind, after }), { signal, cache: 'no-store' }),
+    writeRecord: (change, signal) => request('/api/sync/records', { method: 'PUT', body: JSON.stringify(change), signal }),
+    putPhoto: (digest, data, signal) => request('/api/sync/photos/' + digest, {
+      method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: data, signal,
+    }),
+    getPhoto: (digest, signal) => request('/api/sync/photos/' + digest, { signal, cache: 'no-store' }, true),
     health: () => fetchImpl(`${normalizedBase}/health`).then((r) => r.json()),
     register: (email, password) =>
       request('/api/auth/register', {
@@ -43,6 +52,8 @@ export function createCloudClient({ baseUrl, token, fetchImpl = globalThis.fetch
         method: 'POST',
         body: JSON.stringify({ email, password }),
       }),
+    getBackup: () => request('/api/backup', { cache: 'no-store' }),
+    saveBackup: (snapshot) => request('/api/backup', { method: 'PUT', body: JSON.stringify(snapshot) }),
     migrateBackup: (backupPayload) => {
       if (!token) throw new Error('Authentication token is required.');
       return request('/api/migrate', {
@@ -58,5 +69,20 @@ export function createCloudClient({ baseUrl, token, fetchImpl = globalThis.fetch
       if (!token) throw new Error('Authentication token is required.');
       return request('/api/account', { method: 'DELETE' });
     },
+    analyzeItemPhoto: (photoDataUrl) =>
+      request('/api/ai/analyze-item', {
+        method: 'POST',
+        body: JSON.stringify({ photoDataUrl }),
+      }),
+    pairOutfitsAi: ({ items, occasion = 'any', season = 'any', weather = 'any', limit = 5 }) =>
+      request('/api/ai/pair-outfits', {
+        method: 'POST',
+        body: JSON.stringify({ items, occasion, season, weather, limit }),
+      }),
+    generateOutfitImage: ({ items, title, stylingNotes = '' }) =>
+      request('/api/ai/generate-outfit-image', {
+        method: 'POST',
+        body: JSON.stringify({ items, title, stylingNotes }),
+      }),
   };
 }

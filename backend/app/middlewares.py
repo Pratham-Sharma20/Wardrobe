@@ -11,6 +11,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.base import BaseHTTPMiddleware
 from .config import get_settings
+from .store import WardrobeStore, get_store
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -109,7 +110,7 @@ def decode_access_token(token: str) -> AuthenticatedUser:
     return AuthenticatedUser(user_id=user_id, email=payload.get("email"))
 
 
-def get_current_user(
+def get_session_subject(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> AuthenticatedUser:
     if credentials is None or credentials.scheme.lower() != "bearer":
@@ -118,3 +119,34 @@ def get_current_user(
             detail="Authentication required.",
         )
     return decode_access_token(credentials.credentials)
+
+
+def get_current_user(
+    subject: AuthenticatedUser = Depends(get_session_subject),
+    store: WardrobeStore = Depends(get_store),
+) -> AuthenticatedUser:
+    if store.account_status(subject.user_id) != "active":
+        raise HTTPException(status_code=401, detail="Account is no longer active.")
+    return subject
+
+
+def get_deletion_user(
+    subject: AuthenticatedUser = Depends(get_session_subject),
+    store: WardrobeStore = Depends(get_store),
+) -> AuthenticatedUser:
+    if store.account_status(subject.user_id) not in ("active", "deleting"):
+        raise HTTPException(status_code=401, detail="Account is no longer active.")
+    return subject
+
+
+def get_writing_user(
+    user: AuthenticatedUser = Depends(get_current_user),
+    store: WardrobeStore = Depends(get_store),
+):
+    try:
+        yield user
+    finally:
+        # A concurrent deletion may have passed this request after authentication.
+        if store.account_status(user.user_id) != "active":
+            store.delete_account_data(user.user_id)
+            raise HTTPException(status_code=401, detail="Account is no longer active.")

@@ -1,0 +1,45 @@
+name: Cloud beta
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  beta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - run: python -m pip install -r backend/requirements.txt
+      - name: Prepare disposable MongoDB launcher
+        run: |
+          docker pull mongo:8.0
+          cat > "$RUNNER_TEMP/test-mongod" <<'SH'
+          #!/bin/bash
+          set -eu
+          dir="$2"
+          exec docker run --rm --network host --user "$(id -u):$(id -g)" -v "$dir:$dir" --entrypoint mongod mongo:8.0 "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/test-mongod"
+          echo "MONGOD_BINARY=$RUNNER_TEMP/test-mongod" >> "$GITHUB_ENV"
+      - name: API, restore, deletion, two-device sync and recommendation checks
+        run: python -m pytest backend/tests -q -s
+        env:
+          PYTHONPATH: backend
+          RUN_CLOUD_BROWSER: '1'

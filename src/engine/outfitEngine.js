@@ -482,7 +482,7 @@ export function generateOutfits(
     };
   }
 
-  scoredCandidates.sort((a, b) => b.score - a.score);
+  scoredCandidates.sort((a, b) => b.score - a.score || (a.baseKey < b.baseKey ? -1 : a.baseKey > b.baseKey ? 1 : 0));
 
   // Pass 1: Enforce distinct baseKey AND max 2 appearances per item
   const selected = [];
@@ -525,7 +525,7 @@ function pickBestOptional(currentItems, pool, requiredFeel, colorPairs) {
     if (currentItems.some((i) => i.id === candidate.id)) continue;
     const color = scoreColorCompatibility([...currentItems, candidate], colorPairs);
     const bonus = color.score + (requiredFeel ? 4 : 0);
-    if (!best || bonus > best.bonus) {
+    if (!best || bonus > best.bonus || (bonus === best.bonus && candidate.id < best.item.id)) {
       best = { item: candidate, bonus };
     }
   }

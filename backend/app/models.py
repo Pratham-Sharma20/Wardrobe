@@ -1,5 +1,6 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
+from .palette import PALETTE
 
 
 class ColorPair(BaseModel):
@@ -74,7 +75,7 @@ class WardrobeOutfitOut(WardrobeOutfitIn):
 
 class WardrobeSettingsIn(BaseModel):
     neglectedDaysThreshold: int = Field(default=30, ge=1, le=365)
-    colorPairs: list[ColorPair] = Field(default_factory=list)
+    colorPairs: list[ColorPair] = Field(default_factory=lambda: [ColorPair(**pair) for pair in PALETTE["pairs"]])
 
 
 class BackupMigrationPayload(BaseModel):
@@ -94,6 +95,7 @@ class MigrationResult(BaseModel):
 
 
 class RecommendationRequest(BaseModel):
+    seed: int = Field(default=0, ge=0, le=2147483647)
     occasion: str = "any"
     season: str = "any"
     weather: str = "any"

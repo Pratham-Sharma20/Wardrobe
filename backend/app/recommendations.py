@@ -1,5 +1,8 @@
 from __future__ import annotations
-from typing import Iterable
+from datetime import datetime, timezone
+from itertools import combinations
+from math import floor
+from .palette import COLOR_FAMILIES
 from .models import ColorPair, WardrobeItemOut, WardrobeOutfitOut
 
 CATEGORY_TO_ROLE = {
@@ -18,8 +21,6 @@ CATEGORY_TO_ROLE = {
     "footwear": "footwear",
     "accessory": "accessory",
 }
-
-NEUTRAL_COLORS = {"black", "white", "ivory", "beige", "grey", "navy", "brown", "gold", "silver"}
 
 WEATHER_TO_SEASON = {
     "hot": "summer",
@@ -56,33 +57,69 @@ def _matches_context(
     return True
 
 
-def _score_colors(items: Iterable[WardrobeItemOut], color_pairs: list[ColorPair]) -> int:
-    colors = [i.color for i in items]
-    non_neutrals = [c for c in colors if c not in NEUTRAL_COLORS]
-    if len(non_neutrals) <= 1:
-        return 15
-    pair_map = {(p.a, p.b): p.rating for p in color_pairs}
-    pair_map.update({(p.b, p.a): p.rating for p in color_pairs})
+def _mean(scores):
+    # JavaScript Math.round resolves half points toward positive infinity.
+    return floor(sum(scores) / len(scores) + 0.5)
 
-    score = 0
-    count = 0
-    for i in range(len(non_neutrals)):
-        for j in range(i + 1, len(non_neutrals)):
-            c1, c2 = non_neutrals[i], non_neutrals[j]
-            count += 1
-            if c1 == c2:
-                score += 12
-            else:
-                rating = pair_map.get((c1, c2))
-                if rating == "great":
-                    score += 14
-                elif rating == "good":
-                    score += 9
-                elif rating == "clash":
-                    score -= 8
-                else:
-                    score += 4
-    return round(score / max(1, count))
+
+def _score_colors(items, ratings):
+    colors = [item.color for item in items if item.color in COLOR_FAMILIES]
+    if len(colors) < 2:
+        return 8
+    if len(set(colors)) == 1:
+        return 13
+    accents = [color for color in colors if COLOR_FAMILIES[color] != "neutral"]
+    if len(accents) <= 1:
+        return 15
+    scores = []
+    for a, b in combinations(accents, 2):
+        if a == b:
+            scores.append(12)
+        else:
+            scores.append(ratings.get(frozenset((a, b)), 7 if COLOR_FAMILIES[a] == COLOR_FAMILIES[b] else 2))
+    return _mean(scores)
+
+
+def _wear_score(item, now):
+    if not item.wearCount or not item.lastWornAt:
+        return 12
+    try:
+        worn = datetime.fromisoformat(item.lastWornAt)
+        if worn.tzinfo is None:
+            worn = worn.replace(tzinfo=timezone.utc)
+        days = (now - worn).days
+    except ValueError:
+        return 12
+    if days >= 14:
+        return 9
+    if days >= 7:
+        return 4
+    return -8 if days < 2 else 0
+
+
+def _js_key(value):
+    return value.encode("utf-16-be", errors="surrogatepass")
+
+
+def _jitter(signature, seed):
+    if not seed:
+        return 0
+    data = _js_key(signature)
+    for index in range(0, len(data), 2):
+        seed = (seed * 31 + int.from_bytes(data[index:index + 2], "big")) % 997
+    return seed % 11 - 5
+
+
+def _add_optional(pieces, options, preferred, always, ratings):
+    best = None
+    best_bonus = None
+    for item in options:
+        bonus = _score_colors([*pieces, item], ratings) + (4 if preferred else 0)
+        if best is None or bonus > best_bonus or (bonus == best_bonus and _js_key(item.id) < _js_key(best.id)):
+            best = item
+            best_bonus = bonus
+    if best is not None and (always or best_bonus >= 10):
+        pieces.append(best)
 
 
 def generate_server_recommendations(
@@ -95,6 +132,8 @@ def generate_server_recommendations(
     weather: str = "any",
     comfort: list[str] | None = None,
     limit: int = 5,
+    seed: int = 0,
+    now: datetime | None = None,
 ) -> dict:
     comfort_list = comfort or []
     clean = [i for i in items if not i.archived and not i.inLaundry]
@@ -147,31 +186,59 @@ def generate_server_recommendations(
             "message": "No clean, unarchived outfits match the selected filters.",
         }
 
-    disliked_sigs = {o.signature for o in outfits if o.feedback == "dislike"}
-    liked_sigs = {o.signature for o in outfits if o.feedback == "like"}
+    ratings = {}
+    for pair in color_pairs:
+        ratings.setdefault(frozenset((pair.a, pair.b)), {"great": 14, "good": 9, "clash": -8}[pair.rating])
+    now = now or datetime.now(timezone.utc)
+    prefer_layer = effective_season in {"winter", "autumn", "monsoon"} or bool({"warm-layer", "modest"}.intersection(comfort_list))
+    layers = pool("layer")
+    dupattas = pool("dupatta")
+    shoes = pool("footwear", is_footwear=True)
+    accessories = pool("accessory")
+    exact = {}
+    for outfit in outfits:
+        exact.setdefault(outfit.signature, outfit.feedback)
 
     scored = []
     for outfit_type, base_key, core in candidates:
-        sig = "|".join(sorted(i.id for i in core))
-        if sig in disliked_sigs:
+        pieces = core.copy()
+        if outfit_type in ("Separates", "One-piece"):
+            _add_optional(pieces, layers, prefer_layer, prefer_layer, ratings)
+        elif outfit_type in ("Kurta", "Lehenga"):
+            _add_optional(pieces, dupattas, prefer_layer, prefer_layer, ratings)
+        _add_optional(pieces, shoes, True, True, ratings)
+        _add_optional(pieces, accessories, False, False, ratings)
+        ids = {item.id for item in pieces}
+        sig = "|".join(sorted(ids, key=_js_key))
+        if exact.get(sig) == "dislike":
             continue
-        score = _score_colors(core, color_pairs)
-        if sig in liked_sigs:
-            score += 18
+        score = _score_colors(pieces, ratings) + _mean([_wear_score(item, now) for item in pieces])
+        score += 18 if exact.get(sig) == "like" else 0
+        for outfit in outfits:
+            if not ids.isdisjoint(outfit.itemIds):
+                score += {"like": 3, "dislike": -4}.get(outfit.feedback, 0)
+        for item in core:
+            if occasion != "any" and occasion in item.occasions:
+                score += 4
+            if effective_season != "any" and effective_season in item.seasons:
+                score += 4
+        score += _jitter(sig, seed)
         scored.append(
             {
                 "id": f"srv-{sig}",
                 "outfitType": outfit_type,
                 "signature": sig,
                 "baseKey": base_key,
-                "itemIds": [i.id for i in core],
-                "items": [i.model_dump() for i in core],
+                "itemIds": [i.id for i in pieces],
+                "items": pieces,
                 "score": score,
                 "explanation": f"Rule-based ({outfit_type}): Server-verified clean match",
             }
         )
 
-    scored.sort(key=lambda x: x["score"], reverse=True)
+    if not scored:
+        return {"status": "no_matches", "outfits": [], "message": "All matching combinations were previously disliked."}
+    scored.sort(key=lambda x: (-x["score"], _js_key(x["baseKey"])))
     selected = []
     used_bases = set()
     usage: dict[str, int] = {}
@@ -188,4 +255,13 @@ def generate_server_recommendations(
         if len(selected) >= limit:
             break
 
+    for cand in scored:
+        if len(selected) >= limit:
+            break
+        if cand["baseKey"] not in used_bases:
+            selected.append(cand)
+            used_bases.add(cand["baseKey"])
+
+    for outfit in selected:
+        outfit["items"] = [item.model_dump() for item in outfit["items"]]
     return {"status": "ok", "outfits": selected, "message": None}

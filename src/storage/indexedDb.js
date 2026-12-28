@@ -1,7 +1,9 @@
+import { sameRecord } from '../sync/merge.js';
 import { DEFAULT_COLOR_PAIRS } from '../data/constants.js';
 
 const DB_NAME = 'ai-wardrobe-local-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+const SYNC = 'sync';
 
 export const STORES = {
   ITEMS: 'items',
@@ -45,32 +47,79 @@ function classifyError(err, fallbackMessage) {
   return new StorageError(err?.message || fallbackMessage, 'STORAGE_ERROR', err);
 }
 
-/**
- * Validates an imported backup JSON object.
- */
+const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
+const stringList = (value) => Array.isArray(value) && value.every(nonempty);
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function validHistory(row) {
+  return (row.wearCount == null || (Number.isSafeInteger(row.wearCount) && row.wearCount >= 0))
+    && ['createdAt', 'updatedAt', 'lastWornAt'].every((key) => row[key] == null
+      || (typeof row[key] === 'string' && Number.isFinite(Date.parse(row[key]))));
+}
+
+function validItem(item) {
+  return nonempty(item.name) && validHistory(item)
+    && ['category', 'color', 'fabric'].every((key) => item[key] == null || typeof item[key] === 'string')
+    && ['archived', 'inLaundry'].every((key) => item[key] == null || typeof item[key] === 'boolean')
+    && ['occasions', 'seasons', 'comfort', 'tags'].every((key) => item[key] == null || stringList(item[key]))
+    && (item.price == null || (Number.isFinite(item.price) && item.price >= 0))
+    && (item.photoDataUrl == null || (typeof item.photoDataUrl === 'string'
+      && /^data:image[/][a-z0-9.+-]+;base64,[a-z0-9+/]+=*$/i.test(item.photoDataUrl)));
+}
+
+function validOutfit(outfit) {
+  return validHistory(outfit) && nonempty(outfit.signature) && stringList(outfit.itemIds)
+    && outfit.itemIds.length > 0 && new Set(outfit.itemIds).size === outfit.itemIds.length
+    && (outfit.saved == null || typeof outfit.saved === 'boolean')
+    && (outfit.feedback == null || ['like', 'dislike'].includes(outfit.feedback));
+}
+
+function validRows(rows, validate) {
+  const ids = new Set();
+  return Array.isArray(rows) && rows.every((row) => {
+    if (!isRecord(row) || !nonempty(row.id) || ids.has(row.id)) return false;
+    ids.add(row.id);
+    return validate(row);
+  });
+}
+
+function validSettings(settings) {
+  if (!isRecord(settings)) return false;
+  const { neglectedDaysThreshold: days, colorPairs: pairs } = settings;
+  return (days === undefined || (Number.isInteger(days) && days >= 1 && days <= 365))
+    && (pairs === undefined || (Array.isArray(pairs) && pairs.every((pair) => isRecord(pair)
+      && nonempty(pair.a) && nonempty(pair.b) && ['great', 'good', 'clash'].includes(pair.rating))));
+}
+
 export function validateBackupPayload(payload) {
-  if (!payload || typeof payload !== 'object') {
-    return { valid: false, error: 'Backup file is not a valid JSON object.' };
+  if (!isRecord(payload) || ('app' in payload && payload.app !== 'ai-wardrobe')
+      || ('version' in payload && payload.version !== 1)) {
+    return { valid: false, error: 'Unrecognized wardrobe backup format or version.' };
   }
-  if (!Array.isArray(payload.items)) {
-    return { valid: false, error: 'Backup file is missing an "items" list.' };
+  if (!validRows(payload.items, validItem)) {
+    return { valid: false, error: 'Backup contains invalid items or duplicate item IDs.' };
   }
-  if (payload.outfits != null && !Array.isArray(payload.outfits)) {
-    return { valid: false, error: 'Backup file has an invalid "outfits" field.' };
+  if (!validRows(payload.outfits ?? [], validOutfit)) {
+    return { valid: false, error: 'Backup contains invalid outfits or duplicate outfit IDs.' };
   }
-  for (const item of payload.items) {
-    if (!item || typeof item !== 'object' || !item.id || !item.name) {
-      return { valid: false, error: 'Backup contains an item missing required id or name.' };
-    }
+  if (payload.settings != null && !validSettings(payload.settings)) {
+    return { valid: false, error: 'Backup contains invalid wardrobe settings.' };
   }
   return { valid: true, error: null };
+}
+
+function read(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
 }
 
 /**
  * Creates an IndexedDB persistence adapter.
  * Accepts an optional idbFactory (defaults to globalThis.indexedDB) for testing.
  */
-export function createWardrobeStorage(idbFactory = globalThis.indexedDB) {
+export function createWardrobeStorage(idbFactory = globalThis.indexedDB, dbName = DB_NAME) {
   function openDb() {
     return new Promise((resolve, reject) => {
       if (!idbFactory || typeof idbFactory.open !== 'function') {
@@ -85,7 +134,7 @@ export function createWardrobeStorage(idbFactory = globalThis.indexedDB) {
 
       let request;
       try {
-        request = idbFactory.open(DB_NAME, DB_VERSION);
+        request = idbFactory.open(dbName, DB_VERSION);
       } catch (err) {
         reject(classifyError(err, 'Could not open local wardrobe database.'));
         return;
@@ -93,6 +142,7 @@ export function createWardrobeStorage(idbFactory = globalThis.indexedDB) {
 
       request.onupgradeneeded = (event) => {
         const db = event.target.result;
+        if (!db.objectStoreNames.contains(SYNC)) db.createObjectStore(SYNC, { keyPath: 'id' });
         if (!db.objectStoreNames.contains(STORES.ITEMS)) {
           db.createObjectStore(STORES.ITEMS, { keyPath: 'id' });
         }
@@ -117,167 +167,244 @@ export function createWardrobeStorage(idbFactory = globalThis.indexedDB) {
     });
   }
 
-  async function withStore(storeName, mode, operation) {
+  // Only await IndexedDB requests inside operation, so the transaction stays active.
+  async function transaction(names, mode, operation) {
     const db = await openDb();
-    return new Promise((resolve, reject) => {
-      let tx;
-      try {
-        tx = db.transaction(storeName, mode);
-      } catch (err) {
-        db.close?.();
-        reject(classifyError(err, `Failed to start ${mode} transaction on ${storeName}.`));
-        return;
-      }
-
-      const store = tx.objectStore(storeName);
+    try {
+      const tx = db.transaction(names, mode);
       let result;
-
-      tx.oncomplete = () => {
-        db.close?.();
-        resolve(result);
-      };
-
-      tx.onerror = (event) => {
-        db.close?.();
-        reject(classifyError(event.target?.error || tx.error, `Storage error in ${storeName}.`));
-      };
-
-      tx.onabort = (event) => {
-        db.close?.();
-        reject(classifyError(event.target?.error || tx.error, `Storage transaction aborted in ${storeName}.`));
-      };
-
-      try {
-        const req = operation(store);
-        if (req && typeof req === 'object' && 'onsuccess' in req) {
-          req.onsuccess = () => {
-            result = req.result;
-          };
-          req.onerror = (event) => {
-            reject(classifyError(event.target?.error, `Request failed in ${storeName}.`));
-          };
-        } else {
-          result = req;
+      let failure;
+      await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error ?? failure ?? new Error('Wardrobe transaction aborted.'));
+        const abort = (err) => {
+          failure ??= err;
+          try {
+            tx.abort();
+          } catch (abortError) {
+            // A failed request may have already started the automatic abort.
+            if (abortError.name !== 'InvalidStateError') reject(abortError);
+          }
+        };
+        try {
+          Promise.resolve(operation(tx)).then((value) => { result = value; }, abort);
+        } catch (err) {
+          abort(err);
         }
-      } catch (err) {
-        reject(classifyError(err, `Operation failed in ${storeName}.`));
-      }
+      });
+      return result;
+    } catch (err) {
+      throw classifyError(err, 'Wardrobe storage operation failed.');
+    } finally {
+      db.close();
+    }
+  }
+
+  const allStores = Object.values(STORES);
+  async function snapshot(tx) {
+    const [items, photos, outfits, settings] = await Promise.all([
+      read(tx.objectStore(STORES.ITEMS).getAll()),
+      read(tx.objectStore(STORES.PHOTOS).getAll()),
+      read(tx.objectStore(STORES.OUTFITS).getAll()),
+      read(tx.objectStore(STORES.SETTINGS).get(DEFAULT_SETTINGS.id)),
+    ]);
+    const photosById = new Map(photos.map((photo) => [photo.id, photo.dataUrl]));
+    return {
+      items: items.map((item) => ({ archived: false, ...item, photoDataUrl: photosById.get(item.id) ?? null })),
+      outfits,
+      settings: { ...DEFAULT_SETTINGS, ...settings },
+    };
+  }
+
+  function loadAllData() {
+    return transaction(allStores, 'readonly', snapshot);
+  }
+
+  function putItem(tx, item) {
+    const { photoDataUrl, ...record } = item;
+    tx.objectStore(STORES.ITEMS).put(record);
+    const photos = tx.objectStore(STORES.PHOTOS);
+    if (photoDataUrl) {
+      photos.put({ id: item.id, dataUrl: photoDataUrl, updatedAt: new Date().toISOString() });
+    } else {
+      photos.delete(item.id);
+    }
+  }
+
+  function saveItem(item) {
+    return transaction([STORES.ITEMS, STORES.PHOTOS], 'readwrite', (tx) => {
+      putItem(tx, item);
+      return item;
     });
   }
 
-  async function getAll(storeName) {
-    const rows = await withStore(storeName, 'readonly', (store) => store.getAll());
-    return Array.isArray(rows) ? rows : [];
+  function deleteItem(itemId) {
+    return transaction([STORES.ITEMS, STORES.PHOTOS], 'readwrite', (tx) => {
+      tx.objectStore(STORES.ITEMS).delete(itemId);
+      tx.objectStore(STORES.PHOTOS).delete(itemId);
+    });
   }
 
-  async function loadAllData() {
-    const [items, photos, outfits, settingsRows] = await Promise.all([
-      getAll(STORES.ITEMS),
-      getAll(STORES.PHOTOS),
-      getAll(STORES.OUTFITS),
-      getAll(STORES.SETTINGS),
-    ]);
-
-    const photoMap = Object.fromEntries(photos.map((p) => [p.id, p.dataUrl]));
-    const hydratedItems = items.map((item) => ({
-      archived: false,
-      ...item,
-      photoDataUrl: photoMap[item.id] ?? null,
-    }));
-
-    const storedSettings = settingsRows.find((s) => s.id === DEFAULT_SETTINGS.id);
-    const settings = {
-      ...DEFAULT_SETTINGS,
-      ...storedSettings,
-      colorPairs: storedSettings?.colorPairs ?? DEFAULT_SETTINGS.colorPairs,
-    };
-
-    return { items: hydratedItems, outfits, settings };
+  function saveOutfit(outfit) {
+    return transaction(STORES.OUTFITS, 'readwrite', (tx) => {
+      tx.objectStore(STORES.OUTFITS).put(outfit);
+      return outfit;
+    });
   }
 
-  async function saveItem(item) {
-    const { photoDataUrl, ...record } = item;
-    await withStore(STORES.ITEMS, 'readwrite', (store) => store.put(record));
-
-    if (photoDataUrl) {
-      await withStore(STORES.PHOTOS, 'readwrite', (store) =>
-        store.put({ id: item.id, dataUrl: photoDataUrl, updatedAt: new Date().toISOString() })
-      );
-    } else {
-      await withStore(STORES.PHOTOS, 'readwrite', (store) => store.delete(item.id));
-    }
-
-    return item;
+  function deleteOutfit(id) {
+    return transaction(STORES.OUTFITS, 'readwrite', (tx) => { tx.objectStore(STORES.OUTFITS).delete(id); });
   }
 
-  async function deleteItem(itemId) {
-    await withStore(STORES.ITEMS, 'readwrite', (store) => store.delete(itemId));
-    await withStore(STORES.PHOTOS, 'readwrite', (store) => store.delete(itemId));
-  }
-
-  async function saveOutfit(outfit) {
-    await withStore(STORES.OUTFITS, 'readwrite', (store) => store.put(outfit));
-    return outfit;
-  }
-
-  async function deleteOutfit(outfitId) {
-    await withStore(STORES.OUTFITS, 'readwrite', (store) => store.delete(outfitId));
-  }
-
-  async function saveSettings(settings) {
+  function saveSettings(settings) {
     const record = { ...DEFAULT_SETTINGS, ...settings, id: DEFAULT_SETTINGS.id };
-    await withStore(STORES.SETTINGS, 'readwrite', (store) => store.put(record));
-    return record;
+    return transaction(STORES.SETTINGS, 'readwrite', (tx) => {
+      tx.objectStore(STORES.SETTINGS).put(record);
+      return record;
+    });
   }
 
   async function exportBackup() {
-    const data = await loadAllData();
-    return {
-      app: 'ai-wardrobe',
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      items: data.items,
-      outfits: data.outfits,
-      settings: data.settings,
-    };
+    return { app: 'ai-wardrobe', version: 1, exportedAt: new Date().toISOString(), ...await loadAllData() };
   }
 
   async function importBackup(payload) {
     const validation = validateBackupPayload(payload);
-    if (!validation.valid) {
-      throw new StorageError(validation.error, 'INVALID_BACKUP');
-    }
+    if (!validation.valid) throw new StorageError(validation.error, 'INVALID_BACKUP');
+    return transaction(allStores, 'readwrite', (tx) => {
+      for (const name of allStores) tx.objectStore(name).clear();
+      for (const item of payload.items) putItem(tx, { archived: false, ...item });
+      for (const outfit of payload.outfits ?? []) tx.objectStore(STORES.OUTFITS).put(outfit);
+      tx.objectStore(STORES.SETTINGS).put({ ...DEFAULT_SETTINGS, ...payload.settings, id: DEFAULT_SETTINGS.id });
+      return snapshot(tx);
+    });
+  }
 
-    // Clear existing stores before restoring so backup is a clean restore
-    await Promise.all([
-      withStore(STORES.ITEMS, 'readwrite', (store) => store.clear()),
-      withStore(STORES.PHOTOS, 'readwrite', (store) => store.clear()),
-      withStore(STORES.OUTFITS, 'readwrite', (store) => store.clear()),
-    ]);
+  async function findOutfit(store, signature) {
+    const records = await read(store.getAll());
+    return records.find((record) => record.signature === signature);
+  }
 
-    for (const item of payload.items) {
-      await saveItem({ archived: false, ...item });
-    }
+  function newOutfit(signature, itemIds, timestamp) {
+    return {
+      id: 'outfit-' + crypto.randomUUID(), signature, itemIds, saved: false, feedback: null,
+      wearCount: 0, lastWornAt: null, createdAt: timestamp, updatedAt: timestamp,
+    };
+  }
 
-    for (const outfit of payload.outfits ?? []) {
-      await saveOutfit(outfit);
-    }
+  function patchOutfit(outfit, patch) {
+    return transaction(STORES.OUTFITS, 'readwrite', async (tx) => {
+      const store = tx.objectStore(STORES.OUTFITS);
+      const now = new Date().toISOString();
+      const existing = await findOutfit(store, outfit.signature);
+      const record = existing ?? newOutfit(outfit.signature, outfit.itemIds, now);
+      const updated = { ...record, ...patch, updatedAt: now };
+      store.put(updated);
+      return updated;
+    });
+  }
 
-    if (payload.settings) {
-      await saveSettings(payload.settings);
-    }
+  function logWear(itemIds, signature = null) {
+    return transaction([STORES.ITEMS, STORES.OUTFITS], 'readwrite', async (tx) => {
+      const items = tx.objectStore(STORES.ITEMS);
+      const outfits = tx.objectStore(STORES.OUTFITS);
+      const previousItems = await Promise.all([...new Set(itemIds)].map((id) => read(items.get(id))));
+      if (!previousItems.length || previousItems.some((item) => !item || item.inLaundry || item.archived)) {
+        throw new StorageError('One or more pieces are unavailable for wear.');
+      }
+      const previousOutfit = signature ? await findOutfit(outfits, signature) : null;
+      const now = new Date().toISOString();
+      const increment = (row) => ({ ...row, wearCount: (row.wearCount ?? 0) + 1, lastWornAt: now, updatedAt: now });
+      const updatedItems = previousItems.map(increment);
+      for (const row of updatedItems) items.put(row);
+      let updatedOutfit = null;
+      if (signature) {
+        updatedOutfit = increment(previousOutfit ?? newOutfit(signature, itemIds, now));
+        outfits.put(updatedOutfit);
+      }
+      return { previousItems, previousOutfit, updatedItems, updatedOutfit };
+    });
+  }
 
-    return loadAllData();
+  function undoWear({ previousItems, previousOutfit, updatedItems, updatedOutfit }) {
+    return transaction([STORES.ITEMS, STORES.OUTFITS], 'readwrite', async (tx) => {
+      const items = tx.objectStore(STORES.ITEMS);
+      const outfits = tx.objectStore(STORES.OUTFITS);
+      async function assertUnchanged(store, expected) {
+        const current = await read(store.get(expected.id));
+        if (!current || current.updatedAt !== expected.updatedAt || current.wearCount !== expected.wearCount) {
+          throw new StorageError('This wear can no longer be undone because the wardrobe changed.');
+        }
+      }
+      await Promise.all(updatedItems.map((item) => assertUnchanged(items, item)));
+      if (updatedOutfit) await assertUnchanged(outfits, updatedOutfit);
+      for (const item of previousItems) items.put(item);
+      if (previousOutfit) outfits.put(previousOutfit);
+      else if (updatedOutfit) outfits.delete(updatedOutfit.id);
+    });
+  }
+
+  function initializeSync(payload) {
+    return transaction([...allStores, SYNC], 'readwrite', async (tx) => {
+      const journal = tx.objectStore(SYNC);
+      if (await read(journal.get('initialized'))) return;
+      for (const item of payload.items) putItem(tx, item);
+      for (const outfit of payload.outfits) tx.objectStore(STORES.OUTFITS).put(outfit);
+      tx.objectStore(STORES.SETTINGS).put(payload.settings);
+      journal.put({ id: 'initialized', device: crypto.randomUUID() });
+    });
+  }
+
+  function syncState() {
+    return transaction([...allStores, SYNC], 'readonly', async (tx) => ({
+      closet: await snapshot(tx),
+      checkpoints: await read(tx.objectStore(SYNC).getAll()),
+    }));
+  }
+
+  function stageSync(kind, id, priorRev, observed, value) {
+    return transaction(SYNC, 'readwrite', async (tx) => {
+      const journal = tx.objectStore(SYNC);
+      const key = kind + '/' + id;
+      const row = await read(journal.get(key)) ?? { id: key, kind, recordId: id, rev: null, value: null };
+      if (row.rev !== priorRev) throw new Error('Checkpoint changed. Retry sync.');
+      if (row.pending && sameRecord(row.pending.value, value)) return row.pending.mutation;
+      const pending = { mutation: crypto.randomUUID(), observed, value };
+      journal.put({ ...row, pending });
+      return pending.mutation;
+    });
+  }
+
+  // Commit the common ancestor together with its local record. A write made
+  // while the network request was in flight remains available for the next pass.
+  function applySync(kind, id, priorRev, observed, next, remote) {
+    return transaction([...allStores, SYNC], 'readwrite', async (tx) => {
+      const journal = tx.objectStore(SYNC);
+      const key = kind + '/' + id;
+      const prior = await read(journal.get(key));
+      if ((prior?.rev ?? null) !== priorRev) return false;
+      const store = tx.objectStore(kind);
+      let current = await read(store.get(id)) ?? null;
+      if (current && kind === STORES.ITEMS) {
+        const photo = await read(tx.objectStore(STORES.PHOTOS).get(id));
+        current = { archived: false, ...current, photoDataUrl: photo?.dataUrl ?? null };
+      }
+      if (kind === STORES.SETTINGS) current = { ...DEFAULT_SETTINGS, ...current };
+      if (!sameRecord(current, observed)) return false;
+      if (!sameRecord(current, next)) {
+        if (next === null) {
+          store.delete(id);
+          if (kind === STORES.ITEMS) tx.objectStore(STORES.PHOTOS).delete(id);
+        } else if (kind === STORES.ITEMS) putItem(tx, next);
+        else store.put(next);
+      }
+      journal.put({ id: key, kind, recordId: id, rev: remote.rev, value: remote.value });
+      return true;
+    });
   }
 
   return {
-    loadAllData,
-    saveItem,
-    deleteItem,
-    saveOutfit,
-    deleteOutfit,
-    saveSettings,
-    exportBackup,
-    importBackup,
+    loadAllData, saveItem, deleteItem, saveOutfit, deleteOutfit, saveSettings,
+    exportBackup, importBackup, patchOutfit, logWear, undoWear, initializeSync, syncState, stageSync, applySync,
   };
 }

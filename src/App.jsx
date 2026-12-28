@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import './App.css';
 import { createCloudClient } from './api/cloudClient.js';
+import { synchronize } from './sync/synchronize.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './App.css';
+import { apiUrl, loadSession } from './api/session.js';
+import { CloudBackupPanel } from './components/CloudBackupPanel.jsx';
 import { ClosetView } from './components/ClosetView.jsx';
 import { ConfirmDialog } from './components/ConfirmDialog.jsx';
 import { InsightsView } from './components/InsightsView.jsx';
@@ -8,10 +11,28 @@ import { ItemFormModal } from './components/ItemFormModal.jsx';
 import { OutfitStudioView } from './components/OutfitStudioView.jsx';
 import { SAMPLE_ITEMS } from './data/constants.js';
 import { getWardrobeStats } from './engine/analytics.js';
-import { createWardrobeStorage, DEFAULT_SETTINGS } from './storage/indexedDb.js';
+import { createWardrobeStorage, DEFAULT_SETTINGS, validateBackupPayload } from './storage/indexedDb.js';
+import { processPhotoFile } from './utils/photo.js';
 
 export default function App() {
-  const storage = useMemo(() => createWardrobeStorage(), []);
+  const [session, setSession] = useState(loadSession);
+  const [activated, setActivated] = useState(0);
+  const account = session && 'wardrobe-sync/' + apiUrl + '/' + session.userId;
+  let synced = false;
+  try { synced = account && localStorage.getItem(account) === 'enabled'; } catch { /* local-only mode */ }
+  const scope = synced ? account : undefined;
+  const storage = useMemo(() => createWardrobeStorage(globalThis.indexedDB, scope), [scope]);
+  async function enableSync(snapshot) {
+    const target = createWardrobeStorage(globalThis.indexedDB, account);
+    await target.initializeSync(snapshot);
+    localStorage.setItem(account, 'enabled');
+    setActivated(activated + 1);
+  }
+  return <Wardrobe key={scope || 'local'} storage={storage} session={session} setSession={setSession}
+    synced={Boolean(synced)} enableSync={enableSync} />;
+}
+
+function Wardrobe({ storage, session, setSession, synced, enableSync }) {
 
   const [items, setItems] = useState([]);
   const [outfits, setOutfits] = useState([]);
@@ -25,7 +46,114 @@ export default function App() {
   const [isItemModalOpen, setIsItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
   const [deletingItem, setDeletingItem] = useState(null);
-  const [pendingCloudDelete, setPendingCloudDelete] = useState(null);
+
+  const [pendingBackup, setPendingBackup] = useState(null);
+  const [aiUploadStatus, setAiUploadStatus] = useState(null);
+  const wearInFlight = useRef(false);
+
+  const aiClient = useMemo(
+    () => createCloudClient({ baseUrl: apiUrl, token: session?.accessToken }),
+    [session?.accessToken]
+  );
+
+  const handleAiPhotoUpload = async (files) => {
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0) return;
+    setStorageError(null);
+    setAiUploadStatus({ active: true, processed: 0, total: fileList.length, error: null });
+
+    let savedCount = 0;
+    const errors = [];
+
+    for (let i = 0; i < fileList.length; i += 1) {
+      setAiUploadStatus({ active: true, processed: i, total: fileList.length, error: null });
+      const file = fileList[i];
+      const { dataUrl, error } = await processPhotoFile(file);
+      if (error || !dataUrl) {
+        errors.push(`${file.name}: ${error || 'Invalid image'}`);
+        continue;
+      }
+
+      try {
+        const analyzed = await aiClient.analyzeItemPhoto(dataUrl);
+        const nowIso = new Date().toISOString();
+        const record = {
+          id: `item-${crypto.randomUUID()}`,
+          name: analyzed.name,
+          category: analyzed.category,
+          color: analyzed.color,
+          seasons: analyzed.seasons,
+          occasions: analyzed.occasions,
+          fabric: analyzed.fabric || '',
+          price: null,
+          inLaundry: false,
+          archived: false,
+          comfort: analyzed.comfort || [],
+          tags: analyzed.tags || [],
+          photoDataUrl: dataUrl,
+          aiAnalyzed: true,
+          aiSummary: analyzed.aiSummary || '',
+          wearCount: 0,
+          lastWornAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        await storage.saveItem(record);
+        setItems((prev) => [record, ...prev]);
+        savedCount += 1;
+      } catch (err) {
+        errors.push(`${file.name}: ${err?.message || 'AI analysis failed'}`);
+      }
+    }
+
+    setAiUploadStatus({
+      active: false,
+      processed: fileList.length,
+      total: fileList.length,
+      error: errors.length > 0 ? errors.join(' · ') : null,
+    });
+
+    if (savedCount > 0) {
+      notify(`AI added ${savedCount} ${savedCount === 1 ? 'item' : 'items'} to your closet.`);
+    }
+  };
+
+  const handleAiPairOutfits = async ({ occasion, season, weather, limit }) => {
+    const cleanItems = items.filter((item) => !item.archived && !item.inLaundry);
+    const res = await aiClient.pairOutfitsAi({
+      items: cleanItems,
+      occasion,
+      season,
+      weather,
+      limit,
+    });
+    const itemMap = new Map(cleanItems.map((i) => [i.id, i]));
+    return (res.outfits || [])
+      .map((o) => {
+        const resolvedItems = (o.itemIds || []).map((id) => itemMap.get(id)).filter(Boolean);
+        const signature = [...resolvedItems.map((i) => i.id)].sort().join('|');
+        const explanation = o.stylingNotes
+          ? `${o.stylingNotes} (${(o.reasons || []).join('; ')})`
+          : (o.reasons || []).join(' · ');
+        return {
+          ...o,
+          items: resolvedItems,
+          signature,
+          explanation,
+          source: 'ai',
+        };
+      })
+      .filter((o) => o.items.length >= 2);
+  };
+
+  const handleGenerateOutfitImage = async (outfit) => {
+    const res = await aiClient.generateOutfitImage({
+      items: outfit.items || [],
+      title: outfit.title || outfit.outfitType || 'Styled Outfit',
+      stylingNotes: outfit.stylingNotes || outfit.explanation || '',
+    });
+    return res.imageDataUrl;
+  };
 
   useEffect(() => {
     let active = true;
@@ -49,25 +177,72 @@ export default function App() {
     };
   }, [storage]);
 
+  const [syncMessage, setSyncMessage] = useState('');
+  const [conflicts, setConflicts] = useState([]);
+  const [syncAttempt, setSyncAttempt] = useState(0);
+  useEffect(() => {
+    if (!synced || !session || isLoading || isItemModalOpen) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const api = createCloudClient({ baseUrl: apiUrl, token: session.accessToken });
+    let running = false;
+    async function refresh() {
+      const data = await storage.loadAllData();
+      if (signal.aborted) return;
+      setItems(data.items);
+      setOutfits(data.outfits);
+      setSettings(data.settings);
+      setLastWearUndo(null);
+    }
+    async function tick() {
+      if (running || signal.aborted) return;
+      running = true;
+      try {
+        await synchronize(storage, api, signal, refresh, (rows, issues) => {
+          if (!signal.aborted) {
+            setConflicts(rows);
+            setSyncMessage(issues.length ? issues.join(' · ') : rows.length ? 'Review conflicting edits' : 'Synced');
+          }
+        });
+      } catch (err) {
+        if (!signal.aborted) setSyncMessage(err.status === 401 ? 'Session ended. Sign out and sign in again to resume sync.'
+          : err.status === 409 ? 'A record changed. Retrying sync…'
+          : err.status === 413 || err.status === 422 ? err.message + ' Local edits are saved.'
+          : 'Sync paused. Local edits are saved. Retrying…');
+      } finally {
+        running = false;
+      }
+    }
+    function schedule() {
+      if (!navigator.locks) return tick();
+      return navigator.locks.request('wardrobe-sync/' + apiUrl + '/' + session.userId,
+        { ifAvailable: true }, (lock) => lock && tick());
+    }
+    schedule();
+    const timer = setInterval(schedule, 3000);
+    window.addEventListener('online', schedule);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      window.removeEventListener('online', schedule);
+    };
+  }, [synced, session, storage, syncAttempt, isLoading, isItemModalOpen]);
+
   const notify = useCallback((msg, undoPayload = null) => {
     setStatusMessage(msg);
     setLastWearUndo(undoPayload);
   }, []);
 
   const handleSaveItem = async (record) => {
-    try {
-      setStorageError(null);
-      await storage.saveItem(record);
-      setItems((prev) => {
-        const exists = prev.some((i) => i.id === record.id);
-        return exists ? prev.map((i) => (i.id === record.id ? record : i)) : [record, ...prev];
-      });
-      setIsItemModalOpen(false);
-      setEditingItem(null);
-      notify(`Saved "${record.name}" locally.`);
-    } catch (err) {
-      setStorageError(err?.message || 'Failed to save item to local storage.');
-    }
+    setStorageError(null);
+    await storage.saveItem(record);
+    setItems((prev) => {
+      const exists = prev.some((i) => i.id === record.id);
+      return exists ? prev.map((i) => (i.id === record.id ? record : i)) : [record, ...prev];
+    });
+    setIsItemModalOpen(false);
+    setEditingItem(null);
+    notify(`Saved "${record.name}" locally.`);
   };
 
   const handleConfirmDeleteItem = async () => {
@@ -124,54 +299,53 @@ export default function App() {
     }
   };
 
-  const handleLogItemWear = async (itemId) => {
-    const target = items.find((i) => i.id === itemId);
-    if (!target || target.inLaundry || target.archived) return;
-    const nowIso = new Date().toISOString();
-    const updated = {
-      ...target,
-      wearCount: (target.wearCount ?? 0) + 1,
-      lastWornAt: nowIso,
-      updatedAt: nowIso,
-    };
+  const applyWearItems = (records) => {
+    const byId = new Map(records.map((record) => [record.id, record]));
+    setItems((prev) => prev.map((item) => byId.has(item.id)
+      ? { ...byId.get(item.id), photoDataUrl: item.photoDataUrl }
+      : item));
+  };
+
+  const showOutfit = (record) => {
+    setOutfits((prev) => [record, ...prev.filter((outfit) => outfit.id !== record.id)]);
+  };
+
+  const handleWear = async (itemIds, signature) => {
+    if (wearInFlight.current) return;
+    wearInFlight.current = true;
     try {
       setStorageError(null);
-      await storage.saveItem(updated);
-      setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
-      notify(`Logged wear for "${updated.name}" (${updated.wearCount}×).`, {
-        previousItems: [target],
-        previousOutfit: null,
-        hadOutfitBefore: false,
-      });
+      setStatusMessage(null);
+      const change = await storage.logWear(itemIds, signature);
+      applyWearItems(change.updatedItems);
+      if (change.updatedOutfit) showOutfit(change.updatedOutfit);
+      const [item] = change.updatedItems;
+      notify(signature
+        ? `Logged today's wear for ${change.updatedItems.length} pieces.`
+        : `Logged wear for "${item.name}" (${item.wearCount}×).`, change);
     } catch (err) {
       setStorageError(err?.message || 'Failed to log wear.');
+    } finally {
+      wearInFlight.current = false;
     }
   };
 
   const handleUndoWear = async () => {
-    if (!lastWearUndo) return;
-    const { previousItems, previousOutfit, hadOutfitBefore, createdOutfitId } = lastWearUndo;
+    if (!lastWearUndo || wearInFlight.current) return;
+    wearInFlight.current = true;
     try {
       setStorageError(null);
-      await Promise.all(previousItems.map((item) => storage.saveItem(item)));
-      setItems((prev) =>
-        prev.map((i) => previousItems.find((p) => p.id === i.id) ?? i)
-      );
-
-      if (previousOutfit) {
-        await storage.saveOutfit(previousOutfit);
-        setOutfits((prev) =>
-          prev.map((o) => (o.id === previousOutfit.id ? previousOutfit : o))
-        );
-      } else if (!hadOutfitBefore && createdOutfitId) {
-        await storage.deleteOutfit(createdOutfitId);
-        setOutfits((prev) => prev.filter((o) => o.id !== createdOutfitId));
+      await storage.undoWear(lastWearUndo);
+      applyWearItems(lastWearUndo.previousItems);
+      if (lastWearUndo.previousOutfit) showOutfit(lastWearUndo.previousOutfit);
+      else if (lastWearUndo.updatedOutfit) {
+        setOutfits((prev) => prev.filter((row) => row.id !== lastWearUndo.updatedOutfit.id));
       }
-
-      setLastWearUndo(null);
-      setStatusMessage('Undid last logged wear.');
+      notify('Undid last logged wear.');
     } catch (err) {
       setStorageError(err?.message || 'Failed to undo logged wear.');
+    } finally {
+      wearInFlight.current = false;
     }
   };
 
@@ -231,19 +405,35 @@ export default function App() {
       setStorageError(null);
       const text = await file.text();
       const payload = JSON.parse(text);
-      const restored = await storage.importBackup(payload);
-      setItems(restored.items);
-      setOutfits(restored.outfits);
-      setSettings(restored.settings ?? DEFAULT_SETTINGS);
+      const validation = validateBackupPayload(payload);
+      if (!validation.valid) throw new Error(validation.error);
+      setPendingBackup(payload);
+    } catch (err) {
+      setStorageError(err instanceof SyntaxError ? 'Backup file is not valid JSON.' : err.message);
+    }
+  };
+
+  const restoreLocal = async (snapshot) => {
+    const restored = await storage.importBackup(snapshot);
+    setItems(restored.items);
+    setOutfits(restored.outfits);
+    setSettings(restored.settings);
+    setLastWearUndo(null);
+    setStatusMessage(null);
+    setStorageError(null);
+    return restored;
+  };
+
+  const handleConfirmRestore = async () => {
+    const payload = pendingBackup;
+    setPendingBackup(null);
+    try {
+      const restored = await restoreLocal(payload);
       notify(
         `Restored ${restored.items.length} items and ${restored.outfits.length} outfits from backup.`
       );
     } catch (err) {
-      setStorageError(
-        err instanceof SyntaxError
-          ? 'Backup file is not valid JSON.'
-          : err?.message || 'Failed to import backup file.'
-      );
+      setStorageError(err?.message || 'Failed to restore backup.');
     }
   };
 
@@ -258,63 +448,15 @@ export default function App() {
     }
   };
 
-  const handleMigrateToCloud = async ({ baseUrl, token }) => {
-    try {
-      setStorageError(null);
-      const backup = await storage.exportBackup();
-      const client = createCloudClient({ baseUrl, token });
-      const res = await client.migrateBackup(backup);
-      if (res.verified) {
-        notify(
-          `Cloud migration verified: ${res.itemsImported} items, ${res.photosImported} photos, ${res.outfitsImported} outfits uploaded. Local copy kept.`
-        );
-      } else {
-        setStorageError('Cloud migration did not pass verification. Local copy was kept intact.');
-      }
-    } catch (err) {
-      setStorageError(err?.message || 'Cloud migration failed. Local copy was kept intact.');
-    }
-  };
-
-  const handleConfirmDeleteCloudAccount = async () => {
-    if (!pendingCloudDelete) return;
-    const { baseUrl, token } = pendingCloudDelete;
-    setPendingCloudDelete(null);
-    try {
-      setStorageError(null);
-      const client = createCloudClient({ baseUrl, token });
-      await client.deleteAccount();
-      notify('Cloud account and all cloud wardrobe data deleted. Local browser copy remains.');
-    } catch (err) {
-      setStorageError(err?.message || 'Failed to delete cloud account.');
-    }
-  };
-
   const upsertOutfitRecord = async (outfit, patch) => {
-    const existing = outfits.find((o) => o.signature === outfit.signature);
-    const nowIso = new Date().toISOString();
-    const nextRecord = {
-      id: existing?.id ?? `outfit-${crypto.randomUUID()}`,
-      signature: outfit.signature,
-      itemIds: outfit.itemIds ?? outfit.items.map((i) => i.id),
-      saved: existing?.saved ?? false,
-      feedback: existing?.feedback ?? null,
-      wearCount: existing?.wearCount ?? 0,
-      lastWornAt: existing?.lastWornAt ?? null,
-      createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-      ...patch,
-    };
-
     try {
       setStorageError(null);
-      await storage.saveOutfit(nextRecord);
-      setOutfits((prev) =>
-        existing
-          ? prev.map((o) => (o.id === nextRecord.id ? nextRecord : o))
-          : [nextRecord, ...prev]
-      );
-      return nextRecord;
+      const record = await storage.patchOutfit({
+        signature: outfit.signature,
+        itemIds: outfit.itemIds ?? outfit.items.map((item) => item.id),
+      }, patch);
+      showOutfit(record);
+      return record;
     } catch (err) {
       setStorageError(err?.message || 'Failed to save outfit preference.');
       return null;
@@ -337,56 +479,12 @@ export default function App() {
     }
   };
 
-  const handleWearOutfit = async (outfit) => {
-    const nowIso = new Date().toISOString();
-    const pieceIds = new Set(outfit.itemIds ?? outfit.items.map((i) => i.id));
-    const previousItems = items.filter((i) => pieceIds.has(i.id));
-    const updatedItems = previousItems.map((i) => ({
-      ...i,
-      wearCount: (i.wearCount ?? 0) + 1,
-      lastWornAt: nowIso,
-      updatedAt: nowIso,
-    }));
-    const existingOutfit = outfits.find((o) => o.signature === outfit.signature) ?? null;
+  const handleWearOutfit = (outfit) =>
+    handleWear(outfit.itemIds ?? outfit.items.map((item) => item.id), outfit.signature);
 
-    try {
-      setStorageError(null);
-      await Promise.all(updatedItems.map((i) => storage.saveItem(i)));
-      setItems((prev) =>
-        prev.map((i) => updatedItems.find((u) => u.id === i.id) ?? i)
-      );
-      const savedOutfit = await upsertOutfitRecord(outfit, {
-        wearCount: (existingOutfit?.wearCount ?? 0) + 1,
-        lastWornAt: nowIso,
-      });
+  const handleLogItemWear = (id) => handleWear([id]);
 
-      notify(`Logged today's wear for ${updatedItems.length} pieces.`, {
-        previousItems,
-        previousOutfit: existingOutfit,
-        hadOutfitBefore: Boolean(existingOutfit),
-        createdOutfitId: savedOutfit?.id ?? null,
-      });
-    } catch (err) {
-      setStorageError(err?.message || 'Failed to log outfit wear.');
-    }
-  };
-
-  const handleRemoveSavedOutfit = async (outfit) => {
-    try {
-      setStorageError(null);
-      if (outfit.feedback) {
-        const updated = { ...outfit, saved: false, updatedAt: new Date().toISOString() };
-        await storage.saveOutfit(updated);
-        setOutfits((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
-      } else {
-        await storage.deleteOutfit(outfit.id);
-        setOutfits((prev) => prev.filter((o) => o.id !== outfit.id));
-      }
-      notify('Removed saved outfit.');
-    } catch (err) {
-      setStorageError(err?.message || 'Failed to remove saved outfit.');
-    }
-  };
+  const handleRemoveSavedOutfit = (outfit) => handleSaveOutfit(outfit, false);
 
   const stats = useMemo(
     () =>
@@ -438,7 +536,27 @@ export default function App() {
         </nav>
       </header>
 
-      <main id="main-content" className="app-main">
+      <main tabIndex={-1} id="main-content" className="app-main">
+        {synced && <section aria-label="Device sync" className="panel-card">
+          <p>{session.email} · {syncMessage || 'Syncing…'}</p>
+          {conflicts.map((conflict) => (
+            <details key={conflict.kind + '/' + conflict.id}>
+              <summary>Resolve conflicting {conflict.kind} · {conflict.local?.name || conflict.cloud?.name || conflict.id}</summary>
+              {[['Device', conflict.local], ['Cloud', conflict.cloud]].map(([label, row]) => (
+                <div key={label}><strong>{label}</strong>
+                  {row?.photoDataUrl && <img width="80" alt={label + ' photo'} src={row.photoDataUrl} />}
+                  <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row ? JSON.stringify({ ...row, photoDataUrl: undefined }, null, 2) : 'Deleted'}</pre>
+                  <button className="btn btn-secondary" onClick={async () => {
+                    try { await conflict.resolve(label === 'Device'); }
+                    catch { setSyncMessage('Record changed. Refreshing the conflict.'); }
+                    setSyncAttempt((value) => value + 1);
+                  }}>Use {label.toLowerCase()} version</button>
+                </div>
+              ))}
+            </details>
+          ))}
+        </section>}
+
         {storageError && (
           <div className="alert alert-error" role="alert">
             <span>{storageError}</span>
@@ -491,6 +609,8 @@ export default function App() {
               <ClosetView
                 items={items}
                 neglectedDaysThreshold={settings.neglectedDaysThreshold}
+                aiUploadStatus={aiUploadStatus}
+                onAiPhotoUpload={handleAiPhotoUpload}
                 onAddClick={() => {
                   setEditingItem(null);
                   setIsItemModalOpen(true);
@@ -519,6 +639,8 @@ export default function App() {
                 onFeedbackOutfit={handleFeedbackOutfit}
                 onWearOutfit={handleWearOutfit}
                 onGoToCloset={() => setActiveTab('closet')}
+                onAiPairOutfits={handleAiPairOutfits}
+                onGenerateOutfitImage={handleGenerateOutfitImage}
               />
             )}
 
@@ -537,9 +659,10 @@ export default function App() {
                 }}
                 onWearOutfit={handleWearOutfit}
                 onRemoveSavedOutfit={handleRemoveSavedOutfit}
-                onMigrateToCloud={handleMigrateToCloud}
-                onDeleteCloudAccount={(creds) => setPendingCloudDelete(creds)}
-              />
+              >
+                <CloudBackupPanel session={session} setSession={setSession} enableSync={enableSync} syncing={synced} exportLocal={storage.exportBackup} restoreLocal={restoreLocal}
+                  itemCount={items.length} outfitCount={outfits.length} />
+              </InsightsView>
             )}
           </>
         )}
@@ -559,6 +682,15 @@ export default function App() {
       )}
 
       <ConfirmDialog
+        open={Boolean(pendingBackup)}
+        title="Replace your local closet?"
+        message={pendingBackup && `Replace ${items.length} items and ${outfits.length} outfit records with ${pendingBackup.items.length} items and ${pendingBackup.outfits?.length ?? 0} outfit records from this backup? This also replaces photos and settings.`}
+        confirmLabel="Restore backup"
+        onConfirm={handleConfirmRestore}
+        onCancel={() => setPendingBackup(null)}
+      />
+
+      <ConfirmDialog
         open={Boolean(deletingItem)}
         title="Delete wardrobe item permanently?"
         message={
@@ -571,14 +703,7 @@ export default function App() {
         onCancel={() => setDeletingItem(null)}
       />
 
-      <ConfirmDialog
-        open={Boolean(pendingCloudDelete)}
-        title="Delete cloud account and all cloud data?"
-        message="This permanently deletes your cloud wardrobe items, photos, outfits, settings, and account. Your local browser copy will remain."
-        confirmLabel="Delete cloud account"
-        onConfirm={handleConfirmDeleteCloudAccount}
-        onCancel={() => setPendingCloudDelete(null)}
-      />
+
     </div>
   );
 }
